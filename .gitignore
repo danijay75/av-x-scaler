@@ -1,0 +1,25 @@
+# Dépendances & builds
+app/node_modules/
+app/dist-electron/
+app/dist-renderer/
+app/release/
+app/resources/bin/
+
+# Documentation interne, ancien prototype & sorties de test locales
+docs/
+Video2X_ProRes_Launcher_v0.6_source/
+tests_x3_h265/
+
+# Médias vidéo de test
+*.mov
+*.mp4
+*.mkv
+*.avi
+*.webm
+*.mxf
+
+# Système & journaux
+.DS_Store
+Thumbs.db
+*.log
+*.tsbuildinfo
