@@ -70,12 +70,23 @@ export function parseGpuUtilizationLine(line: string): Record<string, number> | 
   }
 }
 
+export function parseDarwinIoregGpuUtilization(stdout: string): number | null {
+  const deviceMatch = stdout.match(/"Device Utilization %"\s*=\s*(\d+(?:\.\d+)?)/i);
+  const rendererMatch = stdout.match(/"Renderer Utilization %"\s*=\s*(\d+(?:\.\d+)?)/i);
+  const raw = deviceMatch?.[1] ?? rendererMatch?.[1];
+  if (!raw) return null;
+  const val = Number(raw);
+  if (!Number.isFinite(val)) return null;
+  return Math.min(100, Math.max(0, Math.round(val)));
+}
+
 export interface BuildSnapshotParams {
   cpuPercent: number;
   ram: { ramPercent: number; ramUsedGb: number; ramTotalGb: number };
   gpus: GpuDevice[];
   gpuUsageByLuid: Record<string, number>;
   gpuUsageByNvencIndex?: Record<number, number>;
+  darwinGpuPercent?: number | null;
   preferredGpuIndex?: number | null;
   timestamp?: number;
 }
@@ -83,7 +94,7 @@ export interface BuildSnapshotParams {
 export function buildSystemMetricsSnapshot(
   params: BuildSnapshotParams,
 ): SystemMetricsSnapshot {
-  const samples: GpuUsageSample[] = params.gpus.map((gpu) => {
+  const samples: GpuUsageSample[] = params.gpus.map((gpu, idx) => {
     let utilization: number | null = null;
     if (gpu.luid) {
       const val = params.gpuUsageByLuid[gpu.luid.toUpperCase()];
@@ -100,6 +111,14 @@ export function buildSystemMetricsSnapshot(
       if (typeof nvVal === 'number' && Number.isFinite(nvVal)) {
         utilization = nvVal;
       }
+    }
+    if (
+      utilization === null &&
+      typeof params.darwinGpuPercent === 'number' &&
+      Number.isFinite(params.darwinGpuPercent) &&
+      (gpu.vendor === 'apple' || idx === 0)
+    ) {
+      utilization = Math.min(100, Math.max(0, Math.round(params.darwinGpuPercent)));
     }
     return {
       index: gpu.index,
@@ -274,6 +293,8 @@ export class SystemMonitorService {
   private preferredGpuIndex: number | null = null;
   private gpuUsageByLuid: Record<string, number> = {};
   private gpuUsageByNvencIndex: Record<number, number> = {};
+  private darwinGpuPercent: number | null = null;
+  private darwinGpuPollInFlight = false;
   private prevCpus: os.CpuInfo[] = os.cpus();
   private latest: SystemMetricsSnapshot;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -320,7 +341,9 @@ export class SystemMonitorService {
     this.timer = setInterval(() => {
       if (!this.running) return;
       this.tickCount += 1;
-      if (process.platform !== 'win32' && this.tickCount % 2 === 0) {
+      if (process.platform === 'darwin' && this.tickCount % 2 === 0) {
+        void this.pollDarwinGpu();
+      } else if (process.platform !== 'win32' && this.tickCount % 2 === 0) {
         void this.pollNvidiaSmi();
       }
       this.refreshSnapshot(true);
@@ -360,6 +383,7 @@ export class SystemMonitorService {
       gpus: this.gpus,
       gpuUsageByLuid: this.gpuUsageByLuid,
       gpuUsageByNvencIndex: this.gpuUsageByNvencIndex,
+      darwinGpuPercent: this.darwinGpuPercent,
       preferredGpuIndex: this.preferredGpuIndex,
       timestamp: Date.now(),
     });
@@ -418,6 +442,26 @@ export class SystemMonitorService {
         this.startGpuCollector();
       }, delayMs);
     });
+  }
+
+  private async pollDarwinGpu(): Promise<void> {
+    if (this.darwinGpuPollInFlight) return;
+    this.darwinGpuPollInFlight = true;
+    try {
+      const { stdout } = await execFileAsync(
+        'ioreg',
+        ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'],
+        { timeout: 1500 },
+      );
+      const parsed = parseDarwinIoregGpuUtilization(stdout);
+      if (parsed !== null) {
+        this.darwinGpuPercent = parsed;
+      }
+    } catch {
+      // Ignorer si ioreg indisponible.
+    } finally {
+      this.darwinGpuPollInFlight = false;
+    }
   }
 
   private async pollNvidiaSmi(): Promise<void> {

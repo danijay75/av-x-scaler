@@ -32,7 +32,7 @@ describe('parseFfprobeOutput', () => {
       ],
     });
 
-    const item = parseFfprobeOutput('C:\\medias\\clip_master.mov', 52428800, sample);
+    const item = parseFfprobeOutput(path.join('/medias', 'clip_master.mov'), 52428800, sample);
     expect(item.fileName).toBe('clip_master.mov');
     expect(item.extension).toBe('.mov');
     expect(item.width).toBe(1920);

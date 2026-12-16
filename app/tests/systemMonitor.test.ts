@@ -4,6 +4,7 @@ import {
   buildSystemMetricsSnapshot,
   computeCpuUsagePercent,
   computeRamUsage,
+  parseDarwinIoregGpuUtilization,
   parseGpuUtilizationLine,
 } from '../src/main/systemMonitor';
 import type { GpuDevice } from '../src/shared/types';
@@ -90,5 +91,34 @@ describe('systemMonitor helpers', () => {
     expect(snap.gpus).toHaveLength(2);
     expect(snap.gpus[0].utilizationPercent).toBe(2);
     expect(snap.gpus[1].utilizationPercent).toBe(83);
+  });
+
+  it('parse la charge GPU macOS depuis ioreg IOAccelerator et l’associe au GPU Apple', () => {
+    const sampleIoreg = `
+      "PerformanceStatistics" = {"Device Utilization %"=42,"Renderer Utilization %"=39,"Tiler Utilization %"=12}
+    `;
+    expect(parseDarwinIoregGpuUtilization(sampleIoreg)).toBe(42);
+    expect(parseDarwinIoregGpuUtilization('"Renderer Utilization %"=18')).toBe(18);
+    expect(parseDarwinIoregGpuUtilization('empty')).toBeNull();
+
+    const snap = buildSystemMetricsSnapshot({
+      cpuPercent: 12,
+      ram: { ramPercent: 50, ramUsedGb: 8, ramTotalGb: 16 },
+      gpus: [
+        {
+          index: 0,
+          name: 'Apple M5',
+          vendor: 'apple',
+          nvencIndex: null,
+          active: true,
+          source: 'os',
+        },
+      ],
+      gpuUsageByLuid: {},
+      darwinGpuPercent: 42,
+      timestamp: 999,
+    });
+    expect(snap.gpuPercent).toBe(42);
+    expect(snap.gpus[0].utilizationPercent).toBe(42);
   });
 });

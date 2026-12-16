@@ -51,7 +51,8 @@
     "files": [
       "dist-electron/**/*",
       "dist-renderer/**/*",
-      "resources/**/*"
+      "resources/**/*",
+      "!resources/bin/**"
     ],
     "asarUnpack": [
       "**/node_modules/onnxruntime-node/**"
@@ -82,6 +83,24 @@
     "mac": {
       "icon": "build/icon.icns",
       "category": "public.app-category.video",
+      "files": [
+        "dist-electron/**/*",
+        "dist-renderer/**/*",
+        "resources/**/*",
+        "!resources/bin/**",
+        "!node_modules/onnxruntime-node/bin/**/win32/**",
+        "!node_modules/onnxruntime-node/bin/**/linux/**"
+      ],
+      "extraResources": [
+        {
+          "from": "resources/bin/darwin",
+          "to": "bin/darwin",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
+      "x64ArchFiles": "**/node_modules/onnxruntime-node/bin/**",
       "target": [
         {
           "target": "dmg",
