@@ -1,9 +1,13 @@
-import { useState, type DragEvent } from 'react';
+import { Fragment, useState, type DragEvent } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  Ban,
   CheckCircle2,
+  Clock,
+  FileX2,
   Film,
   FolderOpen,
   Loader2,
@@ -12,12 +16,12 @@ import {
   Upload,
   Volume2,
   VolumeX,
-  AlertCircle,
 } from 'lucide-react';
 import { computeTargetDimensions } from '../../shared/exportLogic';
-import type { MediaItem, ScaleFactor } from '../../shared/types';
+import type { MediaItem, MediaStatus, ScaleFactor } from '../../shared/types';
 import { useI18n } from '../i18n/I18nContext';
 import type { TranslationKey } from '../i18n/translations';
+import { clampProgress } from '../utils/exportStatus';
 import {
   formatBitrate,
   formatBytes,
@@ -41,6 +45,7 @@ interface MediaTableProps {
   onDropFiles: (paths: string[]) => void;
   onImportClick: () => void;
   onRevealOutput: (outputPath: string) => void;
+  onCleanupSingleItem: (item: MediaItem) => void;
   onPreviewItem: (item: MediaItem) => void;
   onInspectError: (item: MediaItem) => void;
 }
@@ -63,6 +68,50 @@ const COLUMNS: ColumnDef[] = [
   { id: 'audioBitrateKbps', labelKey: 'table.col.audioBitrate', align: 'right' },
 ];
 
+const TOTAL_COLUMNS = COLUMNS.length + 3;
+
+function getRowVisualTheme(
+  status: MediaStatus,
+  selected: boolean,
+): { rowClass: string; borderLeftClass: string } {
+  switch (status) {
+    case 'done':
+      return {
+        rowClass: 'bg-[#4D9A70]/[0.11] hover:bg-[#4D9A70]/[0.17]',
+        borderLeftClass: 'border-l-[3px] border-l-[#4D9A70]',
+      };
+    case 'upscaling':
+    case 'encoding':
+      return {
+        rowClass: 'bg-[#4F7CAC]/[0.13] hover:bg-[#4F7CAC]/[0.18]',
+        borderLeftClass: 'border-l-[3px] border-l-[#4F7CAC]',
+      };
+    case 'queued':
+      return {
+        rowClass: 'bg-[#1B1E24] hover:bg-[#22262E]',
+        borderLeftClass: 'border-l-[3px] border-l-[#636A78]',
+      };
+    case 'cancelled':
+      return {
+        rowClass: 'bg-[#C49A45]/[0.10] hover:bg-[#C49A45]/[0.16]',
+        borderLeftClass: 'border-l-[3px] border-l-[#C49A45]',
+      };
+    case 'error':
+      return {
+        rowClass: 'bg-[#C45C5C]/[0.11] hover:bg-[#C45C5C]/[0.17]',
+        borderLeftClass: 'border-l-[3px] border-l-[#C45C5C]',
+      };
+    case 'idle':
+    default:
+      return {
+        rowClass: selected
+          ? 'bg-[#181A1E]/55 hover:bg-[#1F2228]'
+          : 'bg-[#111214] hover:bg-[#181A1E]/40 opacity-70',
+        borderLeftClass: 'border-l-[3px] border-l-[#2F3440]',
+      };
+  }
+}
+
 export function MediaTable({
   items,
   totalItemsCount,
@@ -76,6 +125,7 @@ export function MediaTable({
   onDropFiles,
   onImportClick,
   onRevealOutput,
+  onCleanupSingleItem,
   onPreviewItem,
   onInspectError,
 }: MediaTableProps) {
@@ -214,34 +264,39 @@ export function MediaTable({
                     </button>
                   </th>
                 ))}
-                <th className="w-24 px-3 py-2.5 text-right text-[11px] font-medium uppercase tracking-wider text-[#9BA1AE]">
+                <th className="min-w-[148px] px-3 py-2.5 text-right text-[11px] font-medium uppercase tracking-wider text-[#9BA1AE]">
                   {t('table.col.status')}
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#1E2127]">
+            <tbody>
               {items.map((item) => {
                 const target = computeTargetDimensions(item.width, item.height, scaleFactor);
                 const resTag = getResolutionTag(item.width, item.height);
+                const isConverting =
+                  item.status === 'upscaling' || item.status === 'encoding';
+                const clampedProgress = clampProgress(item.progress);
+                const { rowClass, borderLeftClass } = getRowVisualTheme(
+                  item.status,
+                  item.selected,
+                );
 
                 return (
-                  <tr
-                    key={item.id}
-                    className={`group transition-colors ${
-                      item.selected
-                        ? 'bg-[#181A1E]/55 hover:bg-[#1F2228]'
-                        : 'bg-[#111214] hover:bg-[#181A1E]/40 opacity-70'
-                    }`}
-                  >
-                    {/* Sélection */}
-                    <td className="px-3 py-2.5 text-center">
+                  <Fragment key={item.id}>
+                    <tr
+                      className={`group transition-colors ${rowClass} ${
+                        isConverting ? '' : 'border-b border-[#1E2127]'
+                      }`}
+                    >
+                      {/* Sélection */}
+                      <td className={`px-3 py-2.5 text-center ${borderLeftClass}`}>
                       <input
                         type="checkbox"
                         checked={item.selected}
-                        disabled={isExporting}
+                        disabled={isExporting || Boolean(item.sourceTrashed)}
                         onChange={() => onToggleSelect(item.id)}
                         aria-label={t('table.selectOne', { name: item.fileName })}
-                        className="w-3.5 h-3.5 accent-[#4F7CAC] rounded cursor-pointer"
+                        className="w-3.5 h-3.5 accent-[#4F7CAC] rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       />
                     </td>
 
@@ -392,21 +447,34 @@ export function MediaTable({
                     {/* État / Actions */}
                     <td className="px-3 py-2.5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1.5">
-                        {(item.status === 'upscaling' || item.status === 'encoding') && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-mono-nums text-[#4F7CAC]">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            {item.progress}%
+                        {item.status === 'idle' && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded border bg-[#1F2228] border-[#2C313A] text-[11px] font-medium text-[#8A919E]">
+                            {t('table.status.idle')}
+                          </span>
+                        )}
+                        {isConverting && (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border bg-[#4F7CAC]/20 border-[#4F7CAC]/45 text-[11px] font-medium font-mono-nums text-[#8AB8E6]">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            {clampedProgress}%
                           </span>
                         )}
                         {item.status === 'queued' && (
-                          <span className="text-[11px] text-[#9BA1AE]">{t('table.status.queued')}</span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-[#262930] border-[#383E4A] text-[11px] font-medium text-[#B0B7C4]">
+                            <Clock className="w-3 h-3" />
+                            {t('table.status.queued')}
+                          </span>
                         )}
                         {item.status === 'done' && (
                           <>
-                            <span className="inline-flex items-center gap-1 text-[11px] text-[#4D9A70]">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-[#4D9A70]/20 border-[#4D9A70]/45 text-[11px] font-medium text-[#6FD09C]">
+                              <CheckCircle2 className="w-3 h-3" />
                               {t('table.status.done')}
                             </span>
+                            {item.sourceTrashed && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#C49A45]/15 border border-[#C49A45]/35 text-[10px] font-medium text-[#D7B267]">
+                                {t('table.status.cleaned')}
+                              </span>
+                            )}
                             {item.outputPath && (
                               <button
                                 type="button"
@@ -417,21 +485,51 @@ export function MediaTable({
                                 <FolderOpen className="w-3.5 h-3.5" />
                               </button>
                             )}
+                            {item.outputPath && !item.sourceTrashed && !isExporting && (
+                              <button
+                                type="button"
+                                onClick={() => onCleanupSingleItem(item)}
+                                className="p-1 rounded hover:bg-[#2A2018] text-[#9BA1AE] hover:text-[#D7B267] cursor-pointer"
+                                title={t('table.trashSource')}
+                              >
+                                <FileX2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </>
                         )}
                         {item.status === 'error' && (
                           <button
                             type="button"
                             onClick={() => onInspectError(item)}
-                            className="inline-flex items-center gap-1 text-[11px] text-[#C45C5C] hover:text-[#E07A7A] hover:underline cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-[#C45C5C]/20 border-[#C45C5C]/45 text-[11px] font-medium text-[#E58A8A] hover:bg-[#C45C5C]/30 cursor-pointer"
                             title={item.errorMessage || t('table.status.errorTitle')}
                           >
-                            <AlertCircle className="w-3.5 h-3.5" />
+                            <AlertCircle className="w-3 h-3" />
                             {t('table.status.error')}
                           </button>
                         )}
                         {item.status === 'cancelled' && (
-                          <span className="text-[11px] text-[#C49A45]">{t('table.status.cancelled')}</span>
+                          clampedProgress > 0 ? (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-[#C49A45]/20 border-[#C49A45]/45 text-[11px] font-medium text-[#E3BA68]"
+                              title={t('table.status.cancelledPartialTitle', {
+                                percent: clampedProgress,
+                              })}
+                            >
+                              <Ban className="w-3 h-3" />
+                              {t('table.status.cancelledAt', {
+                                percent: clampedProgress,
+                              })}
+                            </span>
+                          ) : (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-[#C49A45]/20 border-[#C49A45]/45 text-[11px] font-medium text-[#E3BA68]"
+                              title={t('table.status.notProcessedCancelledTitle')}
+                            >
+                              <Clock className="w-3 h-3" />
+                              {t('table.status.notProcessedCancelled')}
+                            </span>
+                          )
                         )}
                         {!isExporting && (
                           <button
@@ -445,7 +543,52 @@ export function MediaTable({
                         )}
                       </div>
                     </td>
-                  </tr>
+                    </tr>
+                    {isConverting && (
+                      <tr className="bg-[#4F7CAC]/[0.09] border-b border-[#1E2127]">
+                        <td
+                          colSpan={TOTAL_COLUMNS}
+                          className="border-l-[3px] border-l-[#4F7CAC] px-4 pt-0.5 pb-2.5"
+                        >
+                          <div className="flex flex-col gap-1.5">
+                            <div className="flex items-center justify-between gap-4 text-[11px]">
+                              <div className="flex items-center gap-2 min-w-0 text-[#8AB8E6] font-medium">
+                                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                                <span className="truncate">
+                                  {item.stageLabel || t('table.progress.converting')}
+                                </span>
+                              </div>
+                              <div className="font-mono-nums text-[#ECEEF2] shrink-0">
+                                <span>{clampedProgress}%</span>
+                                {item.etaSeconds != null && item.etaSeconds > 0 && (
+                                  <span className="text-[#9BA1AE]">
+                                    {` · ~${formatDuration(item.etaSeconds)} ${t('bottom.etaRemaining')}`}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div
+                              role="progressbar"
+                              aria-valuenow={clampedProgress}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-label={t('table.progress.aria', { name: item.fileName })}
+                              className="h-2 w-full rounded-full bg-[#111214] border border-[#262930] overflow-hidden"
+                            >
+                              <div
+                                className={`h-full rounded-full bg-gradient-to-r from-[#4F7CAC] to-[#6DA0D6] transition-all duration-200 ${
+                                  clampedProgress === 0 ? 'animate-pulse' : ''
+                                }`}
+                                style={{
+                                  width: `${clampedProgress === 0 ? 2 : clampedProgress}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
             </tbody>

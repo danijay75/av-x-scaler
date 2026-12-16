@@ -50,12 +50,12 @@ export function PreviewModal({ item, onClose }: PreviewModalProps) {
       : item?.filePath ?? '';
 
   useEffect(() => {
-    setSourceChoice('source');
+    setSourceChoice(item?.sourceTrashed && item?.outputPath ? 'output' : 'source');
     setRetriedWithProxy(false);
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(item?.durationSec ?? 0);
-  }, [item?.id, item?.durationSec]);
+  }, [item?.id, item?.durationSec, item?.sourceTrashed, item?.outputPath]);
 
   useEffect(() => {
     if (!item || !activeFilePath) return;
@@ -200,20 +200,22 @@ export function PreviewModal({ item, onClose }: PreviewModalProps) {
           <div className="flex items-center gap-2 shrink-0">
             {hasOutput && (
               <div className="inline-flex rounded-md bg-[#111214] border border-[#262930] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRetriedWithProxy(false);
-                    setSourceChoice('source');
-                  }}
-                  className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer transition-colors ${
-                    sourceChoice === 'source'
-                      ? 'bg-[#4F7CAC] text-[#ECEEF2]'
-                      : 'text-[#9BA1AE] hover:text-[#ECEEF2]'
-                  }`}
-                >
-                  {t('preview.sourceTab')}
-                </button>
+                {!item.sourceTrashed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetriedWithProxy(false);
+                      setSourceChoice('source');
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer transition-colors ${
+                      sourceChoice === 'source'
+                        ? 'bg-[#4F7CAC] text-[#ECEEF2]'
+                        : 'text-[#9BA1AE] hover:text-[#ECEEF2]'
+                    }`}
+                  >
+                    {t('preview.sourceTab')}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

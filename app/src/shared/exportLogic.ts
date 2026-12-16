@@ -312,9 +312,19 @@ const VENDOR_SPEED_RANK: Record<GpuDevice['vendor'], number> = {
   other: 1,
 };
 
+function isGpuDiscrete(gpu: GpuDevice): boolean {
+  if (typeof gpu.isDiscrete === 'boolean') return gpu.isDiscrete;
+  if (typeof gpu.vramMb === 'number') return gpu.vramMb >= 1024;
+  return gpu.vendor === 'nvidia' || gpu.vendor === 'amd' || gpu.vendor === 'apple';
+}
+
 export function pickFastestGpu(gpus: GpuDevice[]): GpuDevice | null {
   if (gpus.length === 0) return null;
   return [...gpus].sort((a, b) => {
+    const discreteDiff = Number(isGpuDiscrete(b)) - Number(isGpuDiscrete(a));
+    if (discreteDiff !== 0) return discreteDiff;
+    const vramDiff = (b.vramMb ?? 0) - (a.vramMb ?? 0);
+    if (vramDiff !== 0) return vramDiff;
     const rankDiff = VENDOR_SPEED_RANK[b.vendor] - VENDOR_SPEED_RANK[a.vendor];
     if (rankDiff !== 0) return rankDiff;
     return Number(b.active) - Number(a.active);
@@ -349,7 +359,7 @@ export function recommendHardwareSetup(
   }
 
   if (encoders) {
-    const nvidiaGpu = gpus.find((g) => g.vendor === 'nvidia') ?? null;
+    const nvidiaGpu = pickFastestGpu(gpus.filter((g) => g.vendor === 'nvidia'));
     if ((encoders.nvencH264 || encoders.nvencHevc) && (nvidiaGpu || gpus.length === 0)) {
       return {
         mode: 'nvenc',
@@ -360,7 +370,7 @@ export function recommendHardwareSetup(
       };
     }
 
-    const amdGpu = gpus.find((g) => g.vendor === 'amd') ?? null;
+    const amdGpu = pickFastestGpu(gpus.filter((g) => g.vendor === 'amd'));
     if ((encoders.amfH264 || encoders.amfHevc) && (amdGpu || gpus.length === 0)) {
       return {
         mode: 'amf',
@@ -371,7 +381,7 @@ export function recommendHardwareSetup(
       };
     }
 
-    const intelGpu = gpus.find((g) => g.vendor === 'intel') ?? null;
+    const intelGpu = pickFastestGpu(gpus.filter((g) => g.vendor === 'intel'));
     if ((encoders.qsvH264 || encoders.qsvHevc) && (intelGpu || gpus.length === 0)) {
       return {
         mode: 'qsv',
@@ -396,6 +406,35 @@ export function recommendHardwareSetup(
     gpu: fastestGpu,
     reason: 'Aucun moteur matériel détecté — encodage CPU logiciel',
   };
+}
+
+export function resolveTargetGpu(
+  config: Pick<ExportConfig, 'hardwareAccel' | 'gpuIndex'>,
+  gpus: GpuDevice[],
+  encoders?: HardwareEncodersStatus,
+  platform?: NodeJS.Platform,
+): GpuDevice | null {
+  if (gpus.length === 0) return null;
+
+  if (config.gpuIndex !== 'auto') {
+    const explicit = gpus.find((g) => g.index === config.gpuIndex);
+    if (explicit) return explicit;
+  }
+
+  if (config.hardwareAccel === 'nvenc') {
+    return pickFastestGpu(gpus.filter((g) => g.vendor === 'nvidia')) ?? pickFastestGpu(gpus);
+  }
+  if (config.hardwareAccel === 'amf') {
+    return pickFastestGpu(gpus.filter((g) => g.vendor === 'amd')) ?? pickFastestGpu(gpus);
+  }
+  if (config.hardwareAccel === 'qsv') {
+    return pickFastestGpu(gpus.filter((g) => g.vendor === 'intel')) ?? pickFastestGpu(gpus);
+  }
+
+  if (encoders) {
+    return recommendHardwareSetup(encoders, platform, gpus).gpu ?? pickFastestGpu(gpus);
+  }
+  return pickFastestGpu(gpus);
 }
 
 export function resolveEffectiveHardwareAccel(

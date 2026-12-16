@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,6 +23,7 @@ import {
   getDefaultProfileForCodec,
   getSupportedBitDepthsForCodec,
   resolveEffectiveHardwareAccel,
+  resolveTargetGpu,
 } from '../../shared/exportLogic';
 import type {
   AiModelInfo,
@@ -220,6 +222,8 @@ export function ExportPanel({
   onOpenSettings,
 }: ExportPanelProps) {
   const { t } = useI18n();
+  const [lastCustomFps, setLastCustomFps] =
+    useState<Exclude<TargetFpsOption, 'source'>>('30');
   const notices = evaluateCompatibility(config, selectedItems);
   const aiUpscaleAvailable = Boolean(binaries?.video2x.found);
 
@@ -241,10 +245,12 @@ export function ExportPanel({
         binaries.gpus,
       )
     : 'none';
-  const selectedGpu =
-    config.gpuIndex !== 'auto'
-      ? binaries?.gpus.find((g) => g.index === config.gpuIndex)
-      : binaries?.gpus.find((g) => g.active) ?? binaries?.gpus[0];
+  const selectedGpu = resolveTargetGpu(
+    config,
+    binaries?.gpus ?? [],
+    binaries?.encoders,
+    binaries?.platform,
+  );
 
   const update = (patch: Partial<ExportConfig>) => onChange({ ...config, ...patch });
 
@@ -303,7 +309,6 @@ export function ExportPanel({
         <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[#9BA1AE]">
           {t('export.title')}
         </h2>
-        <span className="text-[11px] text-[#636A78]">{t('export.ready')}</span>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
@@ -719,6 +724,26 @@ export function ExportPanel({
                   </div>
                 )}
 
+                {config.aiModelPreset !== 'none' && selectedGpu && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[#111214] border border-[#262930] text-[10px]">
+                    <span className="text-[#9BA1AE] truncate">
+                      {config.hardwareAccel === 'none' || !config.useHardwareAccel
+                        ? t('hw.none.label')
+                        : t('export.aiGpuTarget', {
+                            index: selectedGpu.index,
+                            name: selectedGpu.name,
+                          })}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="text-[#4F7CAC] hover:text-[#8CB4DC] font-medium shrink-0 cursor-pointer"
+                    >
+                      {t('export.settingsBtn')}
+                    </button>
+                  </div>
+                )}
+
                 {/* Curseurs Netteté & Réduction de bruit */}
                 <div className="space-y-2.5 bg-[#111214] border border-[#262930] rounded-lg p-3">
                   <div className="space-y-1">
@@ -788,7 +813,13 @@ export function ExportPanel({
             <span className="text-[12px] font-medium text-[#ECEEF2]">
               {t('export.s4.title')}
             </span>
-            <span className="font-mono-nums text-[11px] text-[#4F7CAC]">
+            <span
+              className={`font-mono-nums text-[11px] ${
+                config.targetFps === 'source'
+                  ? 'text-[#4D9A70]'
+                  : 'text-[#4F7CAC]'
+              }`}
+            >
               {config.targetFps === 'source'
                 ? firstSelected && firstSelected.fps > 0
                   ? t('export.s4.sourceWithFps', { fps: firstSelected.fps })
@@ -797,12 +828,47 @@ export function ExportPanel({
             </span>
           </div>
 
+          <div className="grid grid-cols-2 gap-1 bg-[#111214] p-1 rounded-lg border border-[#262930]">
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => update({ targetFps: 'source' })}
+              className={`py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                config.targetFps === 'source'
+                  ? 'bg-[#4F7CAC] text-[#ECEEF2]'
+                  : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-[#1F2228]'
+              }`}
+            >
+              {t('export.s4.keep')}
+            </button>
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => {
+                if (config.targetFps === 'source') {
+                  update({ targetFps: lastCustomFps });
+                }
+              }}
+              className={`py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                config.targetFps !== 'source'
+                  ? 'bg-[#4F7CAC] text-[#ECEEF2]'
+                  : 'text-[#9BA1AE] hover:text-[#ECEEF2] hover:bg-[#1F2228]'
+              }`}
+            >
+              {t('export.s4.change')}
+            </button>
+          </div>
+
           <select
             value={config.targetFps}
             disabled={isExporting}
-            onChange={(e) =>
-              update({ targetFps: e.target.value as TargetFpsOption })
-            }
+            onChange={(e) => {
+              const next = e.target.value as TargetFpsOption;
+              if (next !== 'source') {
+                setLastCustomFps(next);
+              }
+              update({ targetFps: next });
+            }}
             aria-label={t('export.s4.aria')}
             className="w-full h-8 px-2.5 rounded-md bg-[#111214] border border-[#262930] text-[12px] text-[#ECEEF2] focus:border-[#4F7CAC] focus:outline-none cursor-pointer"
           >
@@ -813,7 +879,12 @@ export function ExportPanel({
             ))}
           </select>
 
-          {config.targetFps !== 'source' && (
+          {config.targetFps === 'source' ? (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#4D9A70]">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{t('export.s4.keepDesc')}</span>
+            </div>
+          ) : (
             <div className="space-y-1.5">
               <div className="grid grid-cols-2 gap-1 bg-[#111214] p-1 rounded-lg border border-[#262930]">
                 {(

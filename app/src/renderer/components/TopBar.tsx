@@ -1,25 +1,35 @@
-import { FolderPlus, Search, Settings, Trash2, X } from 'lucide-react';
+import { Download, FolderMinus, FolderPlus, Search, Settings, Trash2, X } from 'lucide-react';
+import { APP_VERSION_LABEL } from '../../shared/appInfo';
+import type { UpdateCheckResult } from '../../shared/types';
 import { useI18n } from '../i18n/I18nContext';
 import { LanguageSelector } from './LanguageSelector';
 
 interface TopBarProps {
   mediaCount: number;
+  cleanableCount: number;
   isExporting: boolean;
   searchQuery: string;
+  updateInfo: UpdateCheckResult | null;
   onSearchChange: (value: string) => void;
   onImportClick: () => void;
   onClearAll: () => void;
+  onOpenCleanup: () => void;
   onOpenSettings: () => void;
+  onOpenUpdate: (url: string) => void;
 }
 
 export function TopBar({
   mediaCount,
+  cleanableCount,
   isExporting,
   searchQuery,
+  updateInfo,
   onSearchChange,
   onImportClick,
   onClearAll,
+  onOpenCleanup,
   onOpenSettings,
+  onOpenUpdate,
 }: TopBarProps) {
   const { t } = useI18n();
 
@@ -51,7 +61,7 @@ export function TopBar({
             AV X-Scaler
           </span>
           <span className="text-[11px] font-mono-nums text-[#636A78] bg-[#111214] border border-[#262930] px-1.5 py-0.5 rounded">
-            v1.4
+            {APP_VERSION_LABEL}
           </span>
         </div>
       </div>
@@ -81,6 +91,19 @@ export function TopBar({
           </button>
         )}
 
+        {cleanableCount > 0 && (
+          <button
+            type="button"
+            onClick={onOpenCleanup}
+            disabled={isExporting}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#111214] hover:bg-[#231D14] border border-[#C49A45]/40 hover:border-[#C49A45]/70 disabled:opacity-50 disabled:cursor-not-allowed text-[#D7B267] hover:text-[#ECCB82] text-[12px] font-medium transition-colors cursor-pointer shrink-0"
+            title={t('topbar.cleanupTitle')}
+          >
+            <FolderMinus className="w-3.5 h-3.5" />
+            {t('topbar.cleanup', { count: cleanableCount })}
+          </button>
+        )}
+
         <div className="relative flex-1 min-w-[180px]">
           <Search className="w-3.5 h-3.5 text-[#636A78] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -103,8 +126,22 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Sélecteur de langue + Bouton Paramètres */}
+      {/* Alerte mise à jour + Sélecteur de langue + Bouton Paramètres */}
       <div className="flex items-center gap-2 shrink-0">
+        {updateInfo?.updateAvailable && updateInfo.latestVersion && (
+          <button
+            type="button"
+            onClick={() => onOpenUpdate(updateInfo.releaseUrl)}
+            title={t('update.topbarTooltip', {
+              latest: updateInfo.latestVersion,
+              current: updateInfo.currentVersion,
+            })}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#34A86B] hover:bg-[#3EBC7A] text-[#09130E] font-semibold text-[12px] transition-colors cursor-pointer shadow-sm shadow-[#34A86B]/25"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{t('update.topbarBtn', { version: updateInfo.latestVersion })}</span>
+          </button>
+        )}
         <LanguageSelector />
         <button
           type="button"

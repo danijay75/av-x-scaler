@@ -4,13 +4,17 @@ import path from 'node:path';
 import type {
   AiModelPresetId,
   AppSettings,
+  CleanupDeleteMode,
+  CleanupFileTarget,
   ExportConfig,
   MediaItem,
   PreviewMediaMeta,
   ProbeResult,
+  UpdateCheckResult,
 } from '../shared/types';
 import { deleteAiModel, downloadAiModel, listAiModels } from './aiModels';
 import { detectBinaries, loadSettings, saveSettings } from './binaries';
+import { trashConvertedSourceFiles } from './fileCleanup';
 import { ExportQueueManager } from './pipeline';
 import {
   cleanupPreviewCache,
@@ -18,6 +22,8 @@ import {
   preparePreviewMedia,
 } from './preview';
 import { probeMediaFile } from './probe';
+import { SystemMonitorService } from './systemMonitor';
+import { checkGithubForUpdate } from './updateChecker';
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -34,7 +40,23 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | null = null;
 let allowForceClose = false;
+let latestUpdateResult: UpdateCheckResult | null = null;
+let startupUpdateCheckPromise: Promise<UpdateCheckResult> | null = null;
 const queueManager = new ExportQueueManager();
+const systemMonitor = new SystemMonitorService();
+
+function startStartupUpdateCheck(): Promise<UpdateCheckResult> {
+  if (!startupUpdateCheckPromise) {
+    startupUpdateCheckPromise = checkGithubForUpdate().then((result) => {
+      latestUpdateResult = result;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('app:updateStatus', result);
+      }
+      return result;
+    });
+  }
+  return startupUpdateCheckPromise;
+}
 
 function loadDonationQrDataUrl(): string | null {
   const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
@@ -61,13 +83,43 @@ function loadDonationQrDataUrl(): string | null {
   return null;
 }
 
-function resolveAppIconPath(): string | undefined {
+function resolveWindowsIcoPath(): string | undefined {
   const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const candidates = [
+    path.resolve(__dirname, '../../build/icon.ico'),
+    path.resolve(__dirname, '../../resources/assets/icon.ico'),
+    resPath ? path.join(resPath, 'assets', 'icon.ico') : '',
+  ].filter((c) => Boolean(c) && !c.includes('.asar'));
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // Ignorer un chemin inaccessible.
+    }
+  }
+  return undefined;
+}
+
+function resolveAppIconPath(): string | undefined {
+  const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const pngCandidates = [
     resPath ? path.join(resPath, 'assets', 'icon.png') : '',
     path.resolve(__dirname, '../../resources/assets/icon.png'),
     path.resolve(__dirname, '../../build/icon.png'),
   ].filter(Boolean);
+
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.resolve(__dirname, '../../build/icon.ico'),
+          path.resolve(__dirname, '../../resources/assets/icon.ico'),
+          resPath ? path.join(resPath, 'assets', 'icon.ico') : '',
+          ...pngCandidates,
+        ].filter(Boolean)
+      : pngCandidates;
 
   for (const candidate of candidates) {
     try {
@@ -114,6 +166,23 @@ function createWindow(): void {
       sandbox: false,
     },
   });
+
+  if (process.platform === 'win32') {
+    if (iconPath) {
+      mainWindow.setIcon(iconPath);
+    }
+    const appIconPath = app.isPackaged
+      ? process.execPath
+      : resolveWindowsIcoPath();
+    if (appIconPath) {
+      mainWindow.setAppDetails({
+        appId: 'com.avxscaler.app',
+        appIconPath,
+        appIconIndex: 0,
+        relaunchDisplayName: 'AV X-Scaler',
+      });
+    }
+  }
 
   mainWindow.on('close', (event) => {
     if (shouldPromptOnClose()) {
@@ -171,7 +240,15 @@ async function probeWithConcurrency(
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('binaries:detect', async () => detectBinaries());
+  ipcMain.handle('binaries:detect', async (_e, refreshGpus?: boolean) => {
+    const res = await detectBinaries(undefined, {
+      refreshGpus: Boolean(refreshGpus),
+    });
+    systemMonitor.setGpus(res.gpus);
+    return res;
+  });
+
+  ipcMain.handle('system:getMetrics', () => systemMonitor.getLatest());
 
   ipcMain.handle('settings:get', () => loadSettings());
 
@@ -320,6 +397,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('app:getDonationQr', () => loadDonationQrDataUrl());
+  ipcMain.handle('app:getUpdateStatus', async () => {
+    return latestUpdateResult ?? (await startStartupUpdateCheck());
+  });
 
   ipcMain.handle('shell:openExternal', async (_e, url: string) => {
     if (typeof url === 'string' && /^https:\/\//i.test(url)) {
@@ -334,12 +414,49 @@ function registerIpcHandlers(): void {
   ipcMain.handle('shell:showItemInFolder', (_e, filePath: string) => {
     shell.showItemInFolder(filePath);
   });
+
+  ipcMain.handle(
+    'files:trashConvertedSources',
+    async (
+      _e,
+      targets: CleanupFileTarget[],
+      mode?: CleanupDeleteMode,
+    ) => {
+      if (queueManager.isRunning()) {
+        throw new Error(
+          'Impossible de nettoyer les fichiers pendant un export en cours.',
+        );
+      }
+      const safeMode: CleanupDeleteMode = mode === 'permanent' ? 'permanent' : 'trash';
+      return trashConvertedSourceFiles(
+        targets,
+        (p) => shell.trashItem(p),
+        { mode: safeMode },
+      );
+    },
+  );
 }
 
-void app.whenReady().then(() => {
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.avxscaler.app');
+}
+
+void app.whenReady().then(async () => {
   protocol.handle('avx-media', handleMediaProtocolRequest);
   registerIpcHandlers();
+
+  const updatePromise = startStartupUpdateCheck();
+  await Promise.race([
+    updatePromise,
+    new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+  ]);
+
   createWindow();
+  systemMonitor.start((snapshot) => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+      mainWindow.webContents.send('system:metrics', snapshot);
+    }
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -364,11 +481,13 @@ app.on('before-quit', (event) => {
 });
 
 app.on('will-quit', () => {
+  systemMonitor.stop();
   void cleanupPreviewCache();
 });
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    systemMonitor.stop();
     app.quit();
   }
 });

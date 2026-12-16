@@ -3,8 +3,10 @@ import {
   blendNchwTileIntoOutput,
   computeTileGrid,
   finalizeBlendedFrame,
+  resolveDirectMlDevice,
   rgb24TileToNchwFloat32,
 } from '../src/main/onnxEngine';
+import type { GpuDevice } from '../src/shared/types';
 
 describe('onnxEngine tiling & blending', () => {
   it('calcule une grille de tuiles couvrant toute l’image (dynamique et fixe)', () => {
@@ -65,5 +67,46 @@ describe('onnxEngine tiling & blending', () => {
     const outRgb = new Uint8Array(w * h * 3);
     finalizeBlendedFrame(outAccum, outWeight, outRgb);
     expect(Array.from(outRgb)).toEqual(Array.from(rgb));
+  });
+
+  it('résout le périphérique DirectML sur le GPU discret AMD (GPU 1) en mode auto et explicite', () => {
+    const gpus: GpuDevice[] = [
+      {
+        index: 0,
+        name: 'Intel(R) Iris(R) Xe Graphics',
+        vendor: 'intel',
+        nvencIndex: null,
+        dxgiIndex: 0,
+        vramMb: 128,
+        luid: '0X00000000_0X00011DC9',
+        isDiscrete: false,
+        active: true,
+        source: 'dxgi',
+      },
+      {
+        index: 1,
+        name: 'AMD Radeon RX 6900 XT',
+        vendor: 'amd',
+        nvencIndex: null,
+        dxgiIndex: 1,
+        vramMb: 16338,
+        luid: '0X00000000_0X0001223D',
+        isDiscrete: true,
+        active: false,
+        source: 'dxgi',
+      },
+    ];
+
+    const autoRes = resolveDirectMlDevice({ hardwareAccel: 'auto', gpuIndex: 'auto' }, gpus);
+    expect(autoRes.deviceId).toBe(1);
+    expect(autoRes.gpu?.name).toBe('AMD Radeon RX 6900 XT');
+
+    const amdRes = resolveDirectMlDevice({ hardwareAccel: 'amf', gpuIndex: 1 }, gpus);
+    expect(amdRes.deviceId).toBe(1);
+    expect(amdRes.gpu?.vendor).toBe('amd');
+
+    const intelRes = resolveDirectMlDevice({ hardwareAccel: 'qsv', gpuIndex: 0 }, gpus);
+    expect(intelRes.deviceId).toBe(0);
+    expect(intelRes.gpu?.vendor).toBe('intel');
   });
 });

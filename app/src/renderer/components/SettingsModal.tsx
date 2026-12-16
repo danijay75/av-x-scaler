@@ -4,6 +4,7 @@ import {
   SUFFIX_TOKENS,
   formatOutputFileName,
   isHardwareModeAvailable,
+  pickFastestGpu,
   recommendHardwareSetup,
   toggleSuffixToken,
 } from '../../shared/exportLogic';
@@ -11,6 +12,7 @@ import type {
   AppSettings,
   BinaryStatus,
   ExportConfig,
+  GpuDevice,
   HardwareAccelMode,
 } from '../../shared/types';
 import { useI18n } from '../i18n/I18nContext';
@@ -104,6 +106,92 @@ export function SettingsModal({
     (draft.hardwareAccel === 'auto' || draft.hardwareAccel === recommendation.mode) &&
     (draft.gpuIndex === 'auto' || draft.gpuIndex === targetRecommendedGpuIdx);
 
+  const vendorForEngine = (mode: HardwareAccelMode): GpuDevice['vendor'] | null => {
+    if (mode === 'nvenc') return 'nvidia';
+    if (mode === 'amf') return 'amd';
+    if (mode === 'qsv') return 'intel';
+    return null;
+  };
+
+  const engineForVendor = (vendor: GpuDevice['vendor']): HardwareAccelMode => {
+    if (vendor === 'nvidia' && isHardwareModeAvailable('nvenc', binaries?.encoders, binaries?.platform, gpus)) {
+      return 'nvenc';
+    }
+    if (vendor === 'amd' && isHardwareModeAvailable('amf', binaries?.encoders, binaries?.platform, gpus)) {
+      return 'amf';
+    }
+    if (vendor === 'intel' && isHardwareModeAvailable('qsv', binaries?.encoders, binaries?.platform, gpus)) {
+      return 'qsv';
+    }
+    if (vendor === 'apple' && isHardwareModeAvailable('videotoolbox', binaries?.encoders, binaries?.platform, gpus)) {
+      return 'videotoolbox';
+    }
+    return 'auto';
+  };
+
+  const formatGpuMeta = (gpu: GpuDevice): string => {
+    const parts: string[] = [VENDOR_LABELS[gpu.vendor] ?? 'GPU'];
+    if (typeof gpu.vramMb === 'number' && gpu.vramMb > 0) {
+      parts.push(
+        gpu.vramMb >= 1024
+          ? `${Math.round((gpu.vramMb / 1024) * 10) / 10} Go`
+          : `${gpu.vramMb} Mo`,
+      );
+    }
+    if (typeof gpu.isDiscrete === 'boolean') {
+      parts.push(
+        gpu.isDiscrete
+          ? t('settings.gpuTypeDiscrete')
+          : t('settings.gpuTypeIntegrated'),
+      );
+    }
+    return parts.join(' · ');
+  };
+
+  const handleEngineChange = (nextMode: HardwareAccelMode) => {
+    setDraft((prev) => {
+      const expectedVendor = vendorForEngine(nextMode);
+      let nextGpuIndex = prev.gpuIndex;
+      if (expectedVendor && prev.gpuIndex !== 'auto') {
+        const currentGpu = gpus.find((g) => g.index === prev.gpuIndex);
+        if (currentGpu && currentGpu.vendor !== expectedVendor) {
+          const bestMatch = pickFastestGpu(
+            gpus.filter((g) => g.vendor === expectedVendor),
+          );
+          nextGpuIndex = bestMatch ? bestMatch.index : 'auto';
+        }
+      }
+      return {
+        ...prev,
+        hardwareAccel: nextMode,
+        gpuIndex: nextGpuIndex,
+      };
+    });
+  };
+
+  const handleGpuChange = (val: string) => {
+    const nextGpuIndex: number | 'auto' = val === 'auto' ? 'auto' : Number(val);
+    setDraft((prev) => {
+      let nextEngine = prev.hardwareAccel;
+      if (nextGpuIndex !== 'auto') {
+        const chosenGpu = gpus.find((g) => g.index === nextGpuIndex);
+        const currentEngineVendor = vendorForEngine(prev.hardwareAccel);
+        if (
+          chosenGpu &&
+          currentEngineVendor &&
+          chosenGpu.vendor !== currentEngineVendor
+        ) {
+          nextEngine = engineForVendor(chosenGpu.vendor);
+        }
+      }
+      return {
+        ...prev,
+        gpuIndex: nextGpuIndex,
+        hardwareAccel: nextEngine,
+      };
+    });
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="w-full max-w-xl max-h-[86vh] rounded-xl bg-[#181A1E] border border-[#2C313A] shadow-2xl overflow-hidden flex flex-col">
@@ -177,12 +265,7 @@ export function SettingsModal({
               </label>
               <select
                 value={draft.hardwareAccel}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    hardwareAccel: e.target.value as HardwareAccelMode,
-                  }))
-                }
+                onChange={(e) => handleEngineChange(e.target.value as HardwareAccelMode)}
                 aria-label={t('settings.hwEngineLabel')}
                 className="w-full h-8 px-2.5 rounded-md bg-[#181A1E] border border-[#262930] text-[12px] text-[#ECEEF2] focus:border-[#4F7CAC] focus:outline-none cursor-pointer"
               >
@@ -238,13 +321,7 @@ export function SettingsModal({
               </label>
               <select
                 value={draft.gpuIndex === 'auto' ? 'auto' : String(draft.gpuIndex)}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setDraft((prev) => ({
-                    ...prev,
-                    gpuIndex: val === 'auto' ? 'auto' : Number(val),
-                  }));
-                }}
+                onChange={(e) => handleGpuChange(e.target.value)}
                 aria-label={t('settings.gpuLabel')}
                 className="w-full h-8 px-2.5 rounded-md bg-[#181A1E] border border-[#262930] text-[12px] text-[#ECEEF2] focus:border-[#4F7CAC] focus:outline-none cursor-pointer"
               >
@@ -257,7 +334,7 @@ export function SettingsModal({
                   const isRecGpu = recommendation.gpu?.index === gpu.index;
                   return (
                     <option key={gpu.index} value={String(gpu.index)}>
-                      GPU {gpu.index} — {gpu.name} ({VENDOR_LABELS[gpu.vendor] ?? 'GPU'})
+                      GPU {gpu.index} — {gpu.name} ({formatGpuMeta(gpu)})
                       {isRecGpu
                         ? ` · ${t('settings.gpuRecSuffix')}`
                         : gpu.active

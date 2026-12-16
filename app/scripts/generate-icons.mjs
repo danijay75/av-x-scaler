@@ -228,8 +228,9 @@ function main() {
   const icoSizes = [16, 24, 32, 48, 64, 128, 256];
   const icoBuffer = encodeIco(icoSizes.map((size) => ({ size, png: getPng(size) })));
   fs.writeFileSync(path.join(BUILD_DIR, 'icon.ico'), icoBuffer);
+  fs.writeFileSync(path.join(ASSETS_DIR, 'icon.ico'), icoBuffer);
 
-  console.log('[icons] Genere build/icon.png (1024x1024), resources/assets/icon.png (256x256) et build/icon.ico.');
+  console.log('[icons] Genere build/icon.png (1024x1024), resources/assets/icon.png (256x256), build/icon.ico et resources/assets/icon.ico.');
 
   // 4. Icône macOS (.icns) générée nativement via iconutil lorsque exécuté sur Mac
   if (process.platform === 'darwin') {

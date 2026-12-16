@@ -3,42 +3,42 @@
 $appDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $releaseDir = Join-Path $appDir 'release'
 
-$setupExe = Join-Path $releaseDir 'AV-X-Scaler-1.4-windows-setup.exe'
-$portableExe = Join-Path $releaseDir 'AV-X-Scaler-1.4-windows-portable.exe'
+$setupExe = Join-Path $releaseDir 'AV-X-Scaler-1.5-windows-setup.exe'
+$portableExe = Join-Path $releaseDir 'AV-X-Scaler-1.5-windows-portable.exe'
 
 if (-not (Test-Path $setupExe) -or -not (Test-Path $portableExe)) {
   Write-Error "Binaires Windows manquants dans $releaseDir. Lancez d'abord 'npm run dist:win' depuis $appDir."
   exit 1
 }
 
-$setupZip = Join-Path $releaseDir 'AV-X-Scaler-1.4-windows-setup.zip'
-$portableZip = Join-Path $releaseDir 'AV-X-Scaler-1.4-windows-portable.zip'
+$setupZip = Join-Path $releaseDir 'AV-X-Scaler-1.5-windows-setup.zip'
+$portableZip = Join-Path $releaseDir 'AV-X-Scaler-1.5-windows-portable.zip'
 $checksumsPath = Join-Path $releaseDir 'SHA256SUMS.txt'
 $stagingRoot = Join-Path $releaseDir '_zip-staging'
 
 $readmeContent = @"
-AV X-Scaler v1.4 — Angeli Visions
+AV X-Scaler v1.5 — Angeli Visions
 https://angelivisions.com/fr/av-x-scaler
 
 [FR]
 1. Extrayez tout le contenu de cette archive .zip dans un dossier local.
-2. Lancez AV-X-Scaler-1.4-windows-setup.exe (ou la version portable).
+2. Lancez AV-X-Scaler-1.5-windows-setup.exe (ou la version portable).
 3. Si Windows SmartScreen affiche un avertissement (build non encore signe),
    cliquez sur "Informations complémentaires" puis "Exécuter quand même".
 
 [EN]
 1. Extract all files from this .zip archive to a local folder.
-2. Run AV-X-Scaler-1.4-windows-setup.exe (or the portable executable).
+2. Run AV-X-Scaler-1.5-windows-setup.exe (or the portable executable).
 3. If Windows SmartScreen displays a prompt, click "More info" then "Run anyway".
 
 [DE]
 1. Entpacken Sie den gesamten Inhalt dieses .zip-Archivs in einen lokalen Ordner.
-2. Starten Sie AV-X-Scaler-1.4-windows-setup.exe (oder die Portable-Version).
+2. Starten Sie AV-X-Scaler-1.5-windows-setup.exe (oder die Portable-Version).
 3. Falls Windows SmartScreen warnt: "Weitere Informationen" -> "Trotzdem ausführen".
 
 [ES]
 1. Descomprime todo el contenido de este archivo .zip en una carpeta local.
-2. Ejecuta AV-X-Scaler-1.4-windows-setup.exe (o la versión portable).
+2. Ejecuta AV-X-Scaler-1.5-windows-setup.exe (o la versión portable).
 3. Si Windows SmartScreen muestra un aviso, pulsa "Más información" y luego "Ejecutar de todas formas".
 "@
 
@@ -76,21 +76,21 @@ New-Item -ItemType Directory -Force -Path $stageSetup | Out-Null
 New-Item -ItemType Directory -Force -Path $stagePortable | Out-Null
 
 try {
-  Copy-Item $setupExe -Destination (Join-Path $stageSetup 'AV-X-Scaler-1.4-windows-setup.exe') -Force
+  Copy-Item $setupExe -Destination (Join-Path $stageSetup 'AV-X-Scaler-1.5-windows-setup.exe') -Force
   Set-Content -Path (Join-Path $stageSetup 'README.txt') -Value $readmeContent -Encoding UTF8
   Set-Content -Path (Join-Path $stageSetup 'LICENSE.txt') -Value $licenseContent -Encoding UTF8
 
-  Copy-Item $portableExe -Destination (Join-Path $stagePortable 'AV-X-Scaler-1.4-windows-portable.exe') -Force
+  Copy-Item $portableExe -Destination (Join-Path $stagePortable 'AV-X-Scaler-1.5-windows-portable.exe') -Force
   Set-Content -Path (Join-Path $stagePortable 'README.txt') -Value $readmeContent -Encoding UTF8
   Set-Content -Path (Join-Path $stagePortable 'LICENSE.txt') -Value $licenseContent -Encoding UTF8
 
   if (Test-Path $setupZip) { Remove-Item $setupZip -Force }
   if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
 
-  Write-Host '[zip] Compression AV-X-Scaler-1.4-windows-setup.zip...' -ForegroundColor Cyan
+  Write-Host '[zip] Compression AV-X-Scaler-1.5-windows-setup.zip...' -ForegroundColor Cyan
   Compress-Archive -Path (Join-Path $stageSetup '*') -DestinationPath $setupZip -CompressionLevel Optimal -Force
 
-  Write-Host '[zip] Compression AV-X-Scaler-1.4-windows-portable.zip...' -ForegroundColor Cyan
+  Write-Host '[zip] Compression AV-X-Scaler-1.5-windows-portable.zip...' -ForegroundColor Cyan
   Compress-Archive -Path (Join-Path $stagePortable '*') -DestinationPath $portableZip -CompressionLevel Optimal -Force
 
   $targets = @($setupZip, $portableZip, $setupExe, $portableExe)

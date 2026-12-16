@@ -60,10 +60,15 @@ export function loadSettings(): AppSettings {
         parsed.hardwareAccel && VALID_HW_MODES.includes(parsed.hardwareAccel)
           ? parsed.hardwareAccel
           : 'auto';
+      const rawVersion = parsed.settingsVersion ?? 1;
       const gpuIndex: number | 'auto' =
-        typeof parsed.gpuIndex === 'number' && Number.isInteger(parsed.gpuIndex) && parsed.gpuIndex >= 0
-          ? parsed.gpuIndex
-          : 'auto';
+        rawVersion < 3
+          ? 'auto'
+          : typeof parsed.gpuIndex === 'number' &&
+              Number.isInteger(parsed.gpuIndex) &&
+              parsed.gpuIndex >= 0
+            ? parsed.gpuIndex
+            : 'auto';
       const rawLast = parsed.lastExportConfig;
       const inferredBitDepth =
         rawLast?.videoBitDepth === 8 || rawLast?.videoBitDepth === 10
@@ -72,7 +77,7 @@ export function loadSettings(): AppSettings {
             ? 10
             : 8;
       const shouldMigrateSuffix =
-        (parsed.settingsVersion ?? 1) < 2 &&
+        rawVersion < 2 &&
         rawLast?.fileSuffixTemplate === '_x{scale}_{codec}';
       const lastConfig = rawLast
         ? {
@@ -99,7 +104,7 @@ export function loadSettings(): AppSettings {
           }
         : { ...DEFAULT_EXPORT_CONFIG, hardwareAccel, gpuIndex };
       return {
-        settingsVersion: 2,
+        settingsVersion: 3,
         language,
         termsAccepted,
         ffmpegPath: parsed.ffmpegPath ?? '',
@@ -114,7 +119,7 @@ export function loadSettings(): AppSettings {
     // Ignorer un fichier corrompu et revenir aux valeurs par défaut.
   }
   return {
-    settingsVersion: 2,
+    settingsVersion: 3,
     language: 'fr',
     termsAccepted: false,
     ffmpegPath: '',
@@ -129,7 +134,7 @@ export function loadSettings(): AppSettings {
 export function saveSettings(next: AppSettings): AppSettings {
   const settingsPath = getSettingsPath();
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-  const payload: AppSettings = { ...next, settingsVersion: 2 };
+  const payload: AppSettings = { ...next, settingsVersion: 3 };
   fs.writeFileSync(settingsPath, JSON.stringify(payload, null, 2), 'utf-8');
   return payload;
 }
@@ -320,14 +325,23 @@ async function detectEncoders(ffmpegPath: string | null): Promise<HardwareEncode
     videotoolboxH264: false,
     videotoolboxHevc: false,
     videotoolboxProres: false,
+    vppAmf: false,
+    scaleCuda: false,
+    scaleQsv: false,
   };
   if (!ffmpegPath) return empty;
 
   try {
-    const { stdout } = await execFileAsync(ffmpegPath, ['-hide_banner', '-encoders'], {
-      timeout: 5000,
-      windowsHide: true,
-    });
+    const [{ stdout }, { stdout: filtersStdout }] = await Promise.all([
+      execFileAsync(ffmpegPath, ['-hide_banner', '-encoders'], {
+        timeout: 5000,
+        windowsHide: true,
+      }),
+      execFileAsync(ffmpegPath, ['-hide_banner', '-filters'], {
+        timeout: 5000,
+        windowsHide: true,
+      }).catch(() => ({ stdout: '' })),
+    ]);
     return {
       proresKs: /\bprores_ks\b/.test(stdout),
       dnxhd: /\bdnxhd\b/.test(stdout),
@@ -348,6 +362,9 @@ async function detectEncoders(ffmpegPath: string | null): Promise<HardwareEncode
       videotoolboxH264: /\bh264_videotoolbox\b/.test(stdout),
       videotoolboxHevc: /\bhevc_videotoolbox\b/.test(stdout),
       videotoolboxProres: /\bprores_videotoolbox\b/.test(stdout),
+      vppAmf: /\bvpp_amf\b/.test(filtersStdout),
+      scaleCuda: /\bscale_cuda\b/.test(filtersStdout),
+      scaleQsv: /\bscale_qsv\b/.test(filtersStdout),
     };
   } catch {
     return empty;
@@ -375,7 +392,17 @@ export interface RawGpuCandidate {
   vendor: GpuVendor;
   active: boolean;
   nvencIndex: number | null;
+  explicitIndex?: number;
+  dxgiIndex?: number | null;
+  vulkanIndex?: number | null;
+  vramMb?: number | null;
+  luid?: string | null;
+  isDiscrete?: boolean;
   source: GpuDevice['source'];
+}
+
+function normalizeGpuNameKey(name: string): string {
+  return name.toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
 export function normalizeGpuList(candidates: RawGpuCandidate[]): GpuDevice[] {
@@ -390,7 +417,9 @@ export function normalizeGpuList(candidates: RawGpuCandidate[]): GpuDevice[] {
 
   const byKey = new Map<string, RawGpuCandidate>();
   for (const item of pool) {
-    const key = item.name.toLowerCase().replace(/\s+/g, ' ');
+    const key = item.luid
+      ? `luid:${item.luid.toUpperCase()}`
+      : `name:${normalizeGpuNameKey(item.name)}`;
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, item);
@@ -399,6 +428,12 @@ export function normalizeGpuList(candidates: RawGpuCandidate[]): GpuDevice[] {
         ...existing,
         active: existing.active || item.active,
         nvencIndex: existing.nvencIndex ?? item.nvencIndex,
+        explicitIndex: existing.explicitIndex ?? item.explicitIndex,
+        dxgiIndex: existing.dxgiIndex ?? item.dxgiIndex,
+        vulkanIndex: existing.vulkanIndex ?? item.vulkanIndex,
+        vramMb: existing.vramMb ?? item.vramMb,
+        luid: existing.luid ?? item.luid,
+        isDiscrete: existing.isDiscrete ?? item.isDiscrete,
         vendor: existing.vendor !== 'other' ? existing.vendor : item.vendor,
       });
     }
@@ -413,15 +448,183 @@ export function normalizeGpuList(candidates: RawGpuCandidate[]): GpuDevice[] {
     } else if (nvencIndex !== null) {
       nextNvenc = Math.max(nextNvenc, nvencIndex + 1);
     }
-    return {
-      index: idx,
+    const device: GpuDevice = {
+      index: item.explicitIndex ?? idx,
       name: item.name,
       vendor: item.vendor,
       nvencIndex,
       active: item.active,
       source: item.source,
     };
+    if (item.dxgiIndex !== undefined) device.dxgiIndex = item.dxgiIndex;
+    if (item.vulkanIndex !== undefined) device.vulkanIndex = item.vulkanIndex;
+    if (item.vramMb !== undefined) device.vramMb = item.vramMb;
+    if (item.luid !== undefined) device.luid = item.luid;
+    if (item.isDiscrete !== undefined) device.isDiscrete = item.isDiscrete;
+    return device;
   });
+}
+
+function encodePowerShellUtf16(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+const DXGI_ENUM_PS_SCRIPT = `
+$code = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public class AvxDxgiEnum {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct LUID { public uint LowPart; public int HighPart; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DXGI_ADAPTER_DESC1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public LUID AdapterLuid;
+        public uint Flags;
+    }
+
+    [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIFactory1 {
+        [PreserveSig] int SetPrivateData();
+        [PreserveSig] int SetPrivateDataInterface();
+        [PreserveSig] int GetPrivateData();
+        [PreserveSig] int GetParent();
+        [PreserveSig] int EnumAdapters();
+        [PreserveSig] int MakeWindowAssociation();
+        [PreserveSig] int GetWindowAssociation();
+        [PreserveSig] int CreateSwapChain();
+        [PreserveSig] int CreateSoftwareAdapter();
+        [PreserveSig] int EnumAdapters1(uint adapter, out IDXGIAdapter1 ppAdapter);
+        [PreserveSig] int IsCurrent();
+    }
+
+    [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIAdapter1 {
+        [PreserveSig] int SetPrivateData();
+        [PreserveSig] int SetPrivateDataInterface();
+        [PreserveSig] int GetPrivateData();
+        [PreserveSig] int GetParent();
+        [PreserveSig] int EnumOutputs();
+        [PreserveSig] int GetDesc();
+        [PreserveSig] int CheckInterfaceSupport();
+        [PreserveSig] int GetDesc1(out DXGI_ADAPTER_DESC1 pDesc);
+    }
+
+    [DllImport("dxgi.dll")]
+    static extern int CreateDXGIFactory1(ref Guid riid, out IDXGIFactory1 ppFactory);
+
+    public static List<object> List() {
+        var res = new List<object>();
+        Guid g = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        IDXGIFactory1 factory;
+        int hr = CreateDXGIFactory1(ref g, out factory);
+        if (hr != 0 || factory == null) return res;
+        uint i = 0;
+        while (true) {
+            IDXGIAdapter1 adapter;
+            hr = factory.EnumAdapters1(i, out adapter);
+            if (hr != 0 || adapter == null) break;
+            DXGI_ADAPTER_DESC1 desc;
+            adapter.GetDesc1(out desc);
+            res.Add(new {
+                Index = i,
+                Description = desc.Description,
+                VendorId = desc.VendorId,
+                DedicatedVideoMemoryMB = Math.Round((double)desc.DedicatedVideoMemory.ToUInt64() / (1024.0 * 1024.0)),
+                LuidHex = string.Format("0X{0:X8}_0X{1:X8}", (uint)desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+                Flags = desc.Flags
+            });
+            Marshal.ReleaseComObject(adapter);
+            i++;
+        }
+        Marshal.ReleaseComObject(factory);
+        return res;
+    }
+}
+'@
+Add-Type -TypeDefinition $code
+[AvxDxgiEnum]::List() | ConvertTo-Json -Compress
+`.trim();
+
+interface DxgiAdapterRow {
+  Index?: number;
+  Description?: string;
+  VendorId?: number;
+  DedicatedVideoMemoryMB?: number;
+  LuidHex?: string;
+  Flags?: number;
+}
+
+async function detectDxgiGpus(): Promise<RawGpuCandidate[]> {
+  if (process.platform !== 'win32') return [];
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-EncodedCommand',
+        encodePowerShellUtf16(DXGI_ENUM_PS_SCRIPT),
+      ],
+      { timeout: 6000, windowsHide: true },
+    );
+    const trimmed = stdout.trim();
+    if (!trimmed) return [];
+    const parsed = JSON.parse(trimmed) as DxgiAdapterRow | DxgiAdapterRow[];
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    const out: RawGpuCandidate[] = [];
+
+    for (const row of rows) {
+      const flags = typeof row.Flags === 'number' ? row.Flags : 0;
+      // DXGI_ADAPTER_FLAG_SOFTWARE = 2 (ex. Microsoft Basic Render Driver)
+      if ((flags & 2) !== 0) continue;
+      const name = (row.Description ?? '').trim();
+      if (!name || /microsoft basic render/i.test(name)) continue;
+
+      const dxgiIdx = typeof row.Index === 'number' ? row.Index : out.length;
+      const vramMb =
+        typeof row.DedicatedVideoMemoryMB === 'number' &&
+        Number.isFinite(row.DedicatedVideoMemoryMB)
+          ? Math.max(0, Math.round(row.DedicatedVideoMemoryMB))
+          : null;
+      const vendorFromId =
+        typeof row.VendorId === 'number' && row.VendorId > 0
+          ? parseGpuVendor(row.VendorId)
+          : 'other';
+      const vendor = vendorFromId !== 'other' ? vendorFromId : parseGpuVendor(name);
+      const isDiscrete =
+        (vramMb !== null && vramMb >= 1024) ||
+        vendor === 'nvidia' ||
+        (vendor === 'amd' && (vramMb === null || vramMb >= 512));
+
+      out.push({
+        name,
+        vendor,
+        active: dxgiIdx === 0,
+        nvencIndex: null,
+        explicitIndex: dxgiIdx,
+        dxgiIndex: dxgiIdx,
+        vramMb,
+        luid: row.LuidHex ? row.LuidHex.toUpperCase() : null,
+        isDiscrete,
+        source: 'dxgi',
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 async function detectGpusFromElectron(): Promise<RawGpuCandidate[]> {
@@ -569,12 +772,14 @@ async function detectVideo2xGpus(video2xPath: string | null): Promise<RawGpuCand
     for (const line of stdout.split(/\r?\n/)) {
       const match = line.trim().match(/^\[?(\d+)\]?[:.\s-]+(.+)$/);
       if (match) {
+        const vulkanIdx = Number(match[1]);
         const name = match[2].trim();
         out.push({
           name,
           vendor: parseGpuVendor(name),
           active: match[1] === '0',
           nvencIndex: null,
+          vulkanIndex: Number.isFinite(vulkanIdx) ? vulkanIdx : null,
           source: 'video2x',
         });
       }
@@ -585,21 +790,92 @@ async function detectVideo2xGpus(video2xPath: string | null): Promise<RawGpuCand
   }
 }
 
-export async function detectGpus(video2xPath: string | null): Promise<GpuDevice[]> {
-  const [electronGpus, nvidiaGpus, v2xGpus] = await Promise.all([
-    detectGpusFromElectron(),
-    detectNvidiaSmiGpus(),
-    detectVideo2xGpus(video2xPath),
-  ]);
-
-  let combined = [...nvidiaGpus, ...electronGpus, ...v2xGpus];
-  if (combined.length === 0) {
-    combined = await detectOsFallbackGpus();
-  }
-  return normalizeGpuList(combined);
+function gpuNamesMatch(a: string, b: string): boolean {
+  const na = normalizeGpuNameKey(a);
+  const nb = normalizeGpuNameKey(b);
+  return na === nb || na.includes(nb) || nb.includes(na);
 }
 
-export async function detectBinaries(settings?: AppSettings): Promise<BinaryStatus> {
+let cachedGpus: GpuDevice[] | null = null;
+let cachedGpusVideo2xPath: string | null = null;
+
+export async function detectGpus(
+  video2xPath: string | null,
+  forceRefresh = false,
+): Promise<GpuDevice[]> {
+  if (!forceRefresh && cachedGpus !== null && cachedGpusVideo2xPath === video2xPath) {
+    return cachedGpus;
+  }
+
+  let result: GpuDevice[];
+
+  if (process.platform === 'win32') {
+    const [dxgiGpus, nvidiaGpus, v2xGpus] = await Promise.all([
+      detectDxgiGpus(),
+      detectNvidiaSmiGpus(),
+      detectVideo2xGpus(video2xPath),
+    ]);
+
+    if (dxgiGpus.length > 0) {
+      const usedNvenc = new Set<number>();
+      const usedVulkan = new Set<number>();
+      const enriched = dxgiGpus.map((gpu) => {
+        let nvencIndex = gpu.nvencIndex;
+        if (gpu.vendor === 'nvidia') {
+          const nvIdx = nvidiaGpus.findIndex(
+            (n, idx) => !usedNvenc.has(idx) && gpuNamesMatch(gpu.name, n.name),
+          );
+          if (nvIdx !== -1) {
+            usedNvenc.add(nvIdx);
+            nvencIndex = nvidiaGpus[nvIdx].nvencIndex;
+          }
+        }
+        let vulkanIndex = gpu.vulkanIndex ?? null;
+        const vkIdx = v2xGpus.findIndex(
+          (v, idx) => !usedVulkan.has(idx) && gpuNamesMatch(gpu.name, v.name),
+        );
+        if (vkIdx !== -1) {
+          usedVulkan.add(vkIdx);
+          vulkanIndex = v2xGpus[vkIdx].vulkanIndex ?? null;
+        }
+        return {
+          ...gpu,
+          nvencIndex,
+          vulkanIndex,
+        };
+      });
+      result = normalizeGpuList(enriched);
+    } else {
+      const electronGpus = await detectGpusFromElectron();
+      let combined = [...electronGpus, ...nvidiaGpus, ...v2xGpus];
+      if (combined.length === 0) {
+        combined = await detectOsFallbackGpus();
+      }
+      result = normalizeGpuList(combined);
+    }
+  } else {
+    const [electronGpus, nvidiaGpus, v2xGpus] = await Promise.all([
+      detectGpusFromElectron(),
+      detectNvidiaSmiGpus(),
+      detectVideo2xGpus(video2xPath),
+    ]);
+
+    let combined = [...electronGpus, ...nvidiaGpus, ...v2xGpus];
+    if (combined.length === 0) {
+      combined = await detectOsFallbackGpus();
+    }
+    result = normalizeGpuList(combined);
+  }
+
+  cachedGpus = result;
+  cachedGpusVideo2xPath = video2xPath;
+  return result;
+}
+
+export async function detectBinaries(
+  settings?: AppSettings,
+  options?: { refreshGpus?: boolean },
+): Promise<BinaryStatus> {
   const activeSettings = settings ?? loadSettings();
   const [ffmpeg, ffprobe, video2x] = await Promise.all([
     resolveBinary('ffmpeg', activeSettings.ffmpegPath),
@@ -609,7 +885,7 @@ export async function detectBinaries(settings?: AppSettings): Promise<BinaryStat
 
   const [encoders, gpus] = await Promise.all([
     detectEncoders(ffmpeg.path),
-    detectGpus(video2x.path),
+    detectGpus(video2x.path, Boolean(options?.refreshGpus)),
   ]);
 
   return {

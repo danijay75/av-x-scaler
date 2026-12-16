@@ -37,8 +37,44 @@ export interface MediaItem {
   progress: number;
   thumbnailDataUrl?: string;
   stageLabel?: string;
+  etaSeconds?: number | null;
   outputPath?: string;
   errorMessage?: string;
+  sourceTrashed?: boolean;
+}
+
+export type CleanupDeleteMode = 'trash' | 'permanent';
+
+export interface CleanupFileTarget {
+  mediaId: string;
+  sourcePath: string;
+  outputPath: string;
+}
+
+export type CleanupFileStatus =
+  | 'trashed'
+  | 'deleted'
+  | 'trash_unavailable'
+  | 'skipped_missing_output'
+  | 'skipped_same_path'
+  | 'already_missing'
+  | 'error';
+
+export interface CleanupFileResult {
+  mediaId: string;
+  sourcePath: string;
+  status: CleanupFileStatus;
+  freedBytes: number;
+  errorMessage?: string;
+}
+
+export interface CleanupSourcesResponse {
+  results: CleanupFileResult[];
+  trashedCount: number;
+  deletedCount: number;
+  trashUnavailableCount: number;
+  freedBytes: number;
+  failedCount: number;
 }
 
 export interface PreviewMediaMeta {
@@ -116,8 +152,33 @@ export interface GpuDevice {
   name: string;
   vendor: GpuVendor;
   nvencIndex: number | null;
+  dxgiIndex?: number | null;
+  vulkanIndex?: number | null;
+  vramMb?: number | null;
+  luid?: string | null;
+  isDiscrete?: boolean;
   active: boolean;
-  source: 'electron' | 'nvidia-smi' | 'video2x' | 'os';
+  source: 'dxgi' | 'electron' | 'nvidia-smi' | 'video2x' | 'os';
+}
+
+export interface GpuUsageSample {
+  index: number;
+  name: string;
+  vendor: GpuVendor;
+  luid: string | null;
+  utilizationPercent: number | null;
+}
+
+export interface SystemMetricsSnapshot {
+  cpuPercent: number;
+  ramPercent: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  gpuPercent: number | null;
+  gpuIndex: number | null;
+  gpuName: string | null;
+  gpus: GpuUsageSample[];
+  timestamp: number;
 }
 
 export interface ExportConfig {
@@ -176,6 +237,9 @@ export interface HardwareEncodersStatus {
   videotoolboxH264: boolean;
   videotoolboxHevc: boolean;
   videotoolboxProres: boolean;
+  vppAmf?: boolean;
+  scaleCuda?: boolean;
+  scaleQsv?: boolean;
 }
 
 export interface BinaryInfo {
@@ -230,6 +294,16 @@ export interface QueueFinishedEvent {
 export interface ProbeResult {
   items: MediaItem[];
   errors: { filePath: string; message: string }[];
+}
+
+export interface UpdateCheckResult {
+  checked: boolean;
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseUrl: string;
+  releaseName?: string | null;
+  publishedAt?: string | null;
 }
 
 export const DEFAULT_EXPORT_CONFIG: ExportConfig = {

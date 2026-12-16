@@ -1,7 +1,7 @@
 {
   "name": "av-xscaler",
   "productName": "AV X-Scaler",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "AV X-Scaler — Upscaler vidéo IA (ONNX Super-Résolution) et transcodeur studio professionnel (ProRes, DNxHR, DNxHD, H.264, H.265, AV1).",
   "author": "Angeli Visions",
   "main": "dist-electron/main/index.js",
@@ -74,10 +74,10 @@
       ]
     },
     "nsis": {
-      "artifactName": "AV-X-Scaler-1.4-windows-setup.${ext}"
+      "artifactName": "AV-X-Scaler-1.5-windows-setup.${ext}"
     },
     "portable": {
-      "artifactName": "AV-X-Scaler-1.4-windows-portable.${ext}"
+      "artifactName": "AV-X-Scaler-1.5-windows-portable.${ext}"
     },
     "mac": {
       "icon": "build/icon.icns",
@@ -92,7 +92,7 @@
       ]
     },
     "dmg": {
-      "artifactName": "AV-X-Scaler-1.4-macos-${arch}.${ext}"
+      "artifactName": "AV-X-Scaler-1.5-macos-${arch}.${ext}"
     }
   }
 }

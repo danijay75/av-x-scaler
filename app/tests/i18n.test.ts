@@ -16,10 +16,12 @@ import {
 import { DEFAULT_EXPORT_CONFIG } from '../src/shared/types';
 
 describe('Défauts & internationalisation 4 langues', () => {
-  it('désactive par défaut toute amélioration IA à l’ouverture', () => {
+  it('désactive par défaut toute amélioration IA et conserve les FPS d’origine à l’ouverture', () => {
     expect(DEFAULT_EXPORT_CONFIG.aiModelPreset).toBe('none');
     expect(DEFAULT_EXPORT_CONFIG.aiSharpness).toBe(0);
     expect(DEFAULT_EXPORT_CONFIG.aiNoiseReduction).toBe(0);
+    expect(DEFAULT_EXPORT_CONFIG.targetFps).toBe('source');
+    expect(DEFAULT_EXPORT_CONFIG.fpsMode).toBe('standard');
   });
 
   it('fournit FR, EN, ES, DE avec les mêmes clés complètes et aucune chaîne vide', () => {
@@ -36,15 +38,15 @@ describe('Défauts & internationalisation 4 langues', () => {
   });
 
   it('interpole correctement les variables dans chaque langue', () => {
-    expect(translate('fr', 'bottom.start', { count: 3 })).toBe('Lancer l’export (3)');
-    expect(translate('en', 'bottom.start', { count: 3 })).toBe('Start export (3)');
-    expect(translate('es', 'bottom.start', { count: 3 })).toBe('Iniciar exportación (3)');
-    expect(translate('de', 'bottom.start', { count: 3 })).toBe('Export starten (3)');
+    expect(translate('fr', 'bottom.start', { count: 3 })).toBe('Lancer la conversion (3)');
+    expect(translate('en', 'bottom.start', { count: 3 })).toBe('Start conversion (3)');
+    expect(translate('es', 'bottom.start', { count: 3 })).toBe('Iniciar conversión (3)');
+    expect(translate('de', 'bottom.start', { count: 3 })).toBe('Konvertierung starten (3)');
   });
 
   it('expose les métadonnées Angeli Visions, les liens localisés et les CGU dans les 4 langues', () => {
     expect(APP_NAME).toBe('AV X-Scaler');
-    expect(APP_VERSION).toBe('1.4');
+    expect(APP_VERSION).toBe('1.5');
     expect(WEBSITE_URL).toBe('https://www.angelivisions.com');
     expect(DONATION_URL).toContain('paypal.com/donate');
 

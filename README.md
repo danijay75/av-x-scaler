@@ -2,7 +2,7 @@
 
 Upscaler vidéo IA local (ONNX Super-Résolution) et transcodeur Haute Qualité pour **Windows** et **macOS**.
 
-Version actuelle : **1.4**
+Version actuelle : **1.5**
 
 Site officiel : <https://angelivisions.com/fr/av-x-scaler>  
 Autres langues : [English](https://angelivisions.com/en/av-x-scaler) · [Deutsch](https://angelivisions.com/de/av-x-scaler) · [Español](https://angelivisions.com/es/av-x-scaler)
@@ -56,8 +56,8 @@ npm run dist:win:zip
 ```
 
 Génère dans `app/release/` :
-- `AV-X-Scaler-1.4-windows-setup.exe` et `AV-X-Scaler-1.4-windows-setup.zip`
-- `AV-X-Scaler-1.4-windows-portable.exe` et `AV-X-Scaler-1.4-windows-portable.zip`
+- `AV-X-Scaler-1.5-windows-setup.exe` et `AV-X-Scaler-1.5-windows-setup.zip`
+- `AV-X-Scaler-1.5-windows-portable.exe` et `AV-X-Scaler-1.5-windows-portable.zip`
 - `SHA256SUMS.txt`
 
 ## Crédits & composants Open Source

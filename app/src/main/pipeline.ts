@@ -13,10 +13,12 @@ import type {
 import { downloadAiModel, resolveAiModelSpec } from './aiModels';
 import { runOnnxVideoPass } from './onnxEngine';
 import {
+  HARDWARE_ACCEL_LABELS,
   buildFfmpegArgs,
   buildOutputPath,
   buildVideo2xArgs,
   resolveEffectiveHardwareAccel,
+  resolveTargetGpu,
 } from './presets';
 
 export interface PipelineCallbacks {
@@ -27,6 +29,7 @@ export interface PipelineCallbacks {
 
 export class ExportQueueManager {
   private activeChildren = new Set<ChildProcess>();
+  private activeCancelHooks = new Set<() => void>();
   private cancelled = false;
   private running = false;
 
@@ -36,6 +39,13 @@ export class ExportQueueManager {
 
   public cancel(): void {
     this.cancelled = true;
+    for (const hook of this.activeCancelHooks) {
+      try {
+        hook();
+      } catch {
+        // Ignorer les erreurs d'un hook d'annulation.
+      }
+    }
     for (const child of this.activeChildren) {
       if (!child.killed) {
         child.kill();
@@ -78,6 +88,7 @@ export class ExportQueueManager {
     } finally {
       this.running = false;
       this.activeChildren.clear();
+      this.activeCancelHooks.clear();
       callbacks.onQueueFinished({
         completed,
         failed,
@@ -145,28 +156,39 @@ export class ExportQueueManager {
           throw new Error('Impossible de résoudre le fichier modèle ONNX.');
         }
 
-        await runOnnxVideoPass({
-          item,
-          config,
-          binaries,
-          modelPath: resolvedModelPath,
-          hintScale: aiSpec.catalogEntry?.scale,
-          tileSize: aiSpec.tileSize,
-          outputPath,
-          onProgress: (ratio, stageLabel, etaSeconds) => {
-            callbacks.onProgress({
-              mediaId: item.id,
-              status: 'upscaling',
-              progress: Math.min(99, Math.max(1, Math.round(ratio * 100))),
-              stageLabel,
-              etaSeconds,
-            });
-          },
-          registerChildren: (children) => {
-            this.activeChildren = new Set(children);
-          },
-          isCancelled: () => this.cancelled,
-        });
+        let cancelHookRef: (() => void) | null = null;
+        try {
+          await runOnnxVideoPass({
+            item,
+            config,
+            binaries,
+            modelPath: resolvedModelPath,
+            hintScale: aiSpec.catalogEntry?.scale,
+            tileSize: aiSpec.tileSize,
+            outputPath,
+            onProgress: (ratio, stageLabel, etaSeconds) => {
+              callbacks.onProgress({
+                mediaId: item.id,
+                status: 'upscaling',
+                progress: Math.min(99, Math.max(1, Math.round(ratio * 100))),
+                stageLabel,
+                etaSeconds,
+              });
+            },
+            registerChildren: (children) => {
+              this.activeChildren = new Set(children);
+            },
+            registerCancelHook: (fn) => {
+              cancelHookRef = fn;
+              this.activeCancelHooks.add(fn);
+            },
+            isCancelled: () => this.cancelled,
+          });
+        } finally {
+          if (cancelHookRef) {
+            this.activeCancelHooks.delete(cancelHookRef);
+          }
+        }
 
         callbacks.onProgress({
           mediaId: item.id,
@@ -224,7 +246,13 @@ export class ExportQueueManager {
           etaSeconds: null,
         });
 
-        const v2xArgs = buildVideo2xArgs(item.filePath, tempVideoPath, item, config);
+        const v2xArgs = buildVideo2xArgs(
+          item.filePath,
+          tempVideoPath,
+          item,
+          config,
+          binaries.gpus,
+        );
         await this.runProcess(binaries.video2x.path!, v2xArgs, (line) => {
           const pctMatch = line.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
           if (pctMatch) {
@@ -266,6 +294,30 @@ export class ExportQueueManager {
         ffmpegOptions,
       );
 
+      const effectiveHw = resolveEffectiveHardwareAccel(
+        config,
+        binaries.encoders,
+        binaries.platform,
+        binaries.gpus,
+      );
+      const isHwEligibleCodec =
+        config.videoCodec === 'h264' ||
+        config.videoCodec === 'h265' ||
+        config.videoCodec === 'av1' ||
+        (config.videoCodec === 'prores' && binaries.platform === 'darwin');
+      const attemptedHwEncoder = effectiveHw !== 'none' && isHwEligibleCodec;
+      const usedGpuFilters = ffmpegArgs.includes('-filter_hw_device');
+      const targetGpu =
+        attemptedHwEncoder || usedGpuFilters
+          ? resolveTargetGpu(config, binaries.gpus, binaries.encoders, binaries.platform)
+          : null;
+      const hwStageSuffix =
+        attemptedHwEncoder || usedGpuFilters
+          ? ` · ${HARDWARE_ACCEL_LABELS[effectiveHw]}${
+              targetGpu ? ` (GPU ${targetGpu.index})` : ''
+            }`
+          : '';
+
       const startedAt = Date.now();
       const baseProgress = useVideo2x ? 65 : 0;
       const progressSpan = useVideo2x ? 35 : 100;
@@ -274,7 +326,7 @@ export class ExportQueueManager {
         mediaId: item.id,
         status: 'encoding',
         progress: baseProgress,
-        stageLabel: `Encodage ${config.videoCodec.toUpperCase()}…`,
+        stageLabel: `Encodage ${config.videoCodec.toUpperCase()}${hwStageSuffix}…`,
         etaSeconds: null,
       });
 
@@ -290,35 +342,13 @@ export class ExportQueueManager {
           status: 'encoding',
           progress: pct,
           stageLabel:
-            customLabel ?? `Encodage ${config.videoCodec.toUpperCase()} (${pct}%)`,
+            customLabel ??
+            `Encodage ${config.videoCodec.toUpperCase()}${hwStageSuffix} (${pct}%)`,
           etaSeconds: eta,
         });
       };
 
-      const effectiveHw = resolveEffectiveHardwareAccel(
-        config,
-        binaries.encoders,
-        binaries.platform,
-        binaries.gpus,
-      );
-      const isHwEligibleCodec =
-        config.videoCodec === 'h264' ||
-        config.videoCodec === 'h265' ||
-        config.videoCodec === 'av1' ||
-        (config.videoCodec === 'prores' && binaries.platform === 'darwin');
-      const attemptedHw = effectiveHw !== 'none' && isHwEligibleCodec;
-
-      try {
-        await this.runFfmpegWithProgress(
-          ffmpegPath,
-          ffmpegArgs,
-          item.durationSec,
-          (ratio) => emitProgress(ratio),
-        );
-      } catch (hwErr) {
-        if (this.cancelled || hwErr instanceof CancelledError || !attemptedHw) {
-          throw hwErr;
-        }
+      const runSoftwareFallback = async () => {
         await fs.rm(outputPath, { force: true }).catch(() => {});
         const fallbackArgs = buildFfmpegArgs(
           tempVideoPath ?? item.filePath,
@@ -326,7 +356,7 @@ export class ExportQueueManager {
           outputPath,
           item,
           config,
-          { ...ffmpegOptions, forceSoftware: true },
+          { ...ffmpegOptions, forceSoftware: true, disableGpuFilters: true },
         );
         emitProgress(0, `Repli encodage logiciel ${config.videoCodec.toUpperCase()}…`);
         await this.runFfmpegWithProgress(
@@ -339,6 +369,49 @@ export class ExportQueueManager {
               `Encodage CPU ${config.videoCodec.toUpperCase()}…`,
             ),
         );
+      };
+
+      try {
+        await this.runFfmpegWithProgress(
+          ffmpegPath,
+          ffmpegArgs,
+          item.durationSec,
+          (ratio) => emitProgress(ratio),
+        );
+      } catch (hwErr) {
+        if (
+          this.cancelled ||
+          hwErr instanceof CancelledError ||
+          (!attemptedHwEncoder && !usedGpuFilters)
+        ) {
+          throw hwErr;
+        }
+        if (usedGpuFilters) {
+          await fs.rm(outputPath, { force: true }).catch(() => {});
+          const noGpuFilterArgs = buildFfmpegArgs(
+            tempVideoPath ?? item.filePath,
+            tempVideoPath ? item.filePath : null,
+            outputPath,
+            item,
+            config,
+            { ...ffmpegOptions, disableGpuFilters: true },
+          );
+          try {
+            await this.runFfmpegWithProgress(
+              ffmpegPath,
+              noGpuFilterArgs,
+              item.durationSec,
+              (ratio) => emitProgress(ratio),
+            );
+          } catch (encErr) {
+            if (this.cancelled || encErr instanceof CancelledError || !attemptedHwEncoder) {
+              throw encErr;
+            }
+            await runSoftwareFallback();
+          }
+        } else {
+          await runSoftwareFallback();
+        }
       }
 
       callbacks.onProgress({

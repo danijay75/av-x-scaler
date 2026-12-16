@@ -1,10 +1,12 @@
-import { RotateCcw } from 'lucide-react';
+import { CheckSquare, RotateCcw } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
+import type { MediaStatusSummary } from '../utils/exportStatus';
 import {
   DEFAULT_FILTERS,
   type AlphaFilter,
   type AudioFilter,
   type ResolutionBucket,
+  type StatusFilter,
   type TableFilters,
 } from '../utils/tableFilterSort';
 
@@ -16,6 +18,9 @@ interface FilterBarProps {
   totalCount: number;
   filteredCount: number;
   selectedCount: number;
+  statusSummary: MediaStatusSummary;
+  isExporting: boolean;
+  onSelectUnprocessed: () => void;
 }
 
 export function FilterBar({
@@ -26,6 +31,9 @@ export function FilterBar({
   totalCount,
   filteredCount,
   selectedCount,
+  statusSummary,
+  isExporting,
+  onSelectUnprocessed,
 }: FilterBarProps) {
   const { t } = useI18n();
   const hasActiveFilter =
@@ -34,7 +42,23 @@ export function FilterBar({
     filters.videoCodec !== 'all' ||
     filters.audioCodec !== 'all' ||
     filters.resolution !== 'all' ||
+    filters.status !== 'all' ||
     filters.search.trim() !== '';
+
+  const showStatusLegend =
+    totalCount > 0 &&
+    (isExporting ||
+      statusSummary.done > 0 ||
+      statusSummary.cancelled > 0 ||
+      statusSummary.error > 0 ||
+      statusSummary.queued > 0);
+
+  const toggleStatusFilter = (target: StatusFilter) => {
+    onChange({
+      ...filters,
+      status: filters.status === target ? 'all' : target,
+    });
+  };
 
   const setAudio = (audio: AudioFilter) => onChange({ ...filters, audio });
 
@@ -138,6 +162,22 @@ export function FilterBar({
           ))}
         </select>
 
+        {/* Filtre État de conversion */}
+        <select
+          value={filters.status}
+          onChange={(e) =>
+            onChange({ ...filters, status: e.target.value as StatusFilter })
+          }
+          aria-label={t('filter.statusAria')}
+          className="h-7 px-2.5 rounded-md bg-[#111214] border border-[#262930] text-[11px] text-[#ECEEF2] focus:border-[#4F7CAC] focus:outline-none cursor-pointer"
+        >
+          <option value="all">{t('filter.statusAll')}</option>
+          <option value="done">{t('filter.statusDone')}</option>
+          <option value="unprocessed">{t('filter.statusPending')}</option>
+          <option value="cancelled">{t('filter.statusCancelled')}</option>
+          <option value="error">{t('filter.statusError')}</option>
+        </select>
+
         {hasActiveFilter && (
           <button
             type="button"
@@ -155,6 +195,90 @@ export function FilterBar({
         {' · '}
         <span className="text-[#ECEEF2] font-medium">{selectedLabel}</span>
       </div>
+
+      {showStatusLegend && (
+        <div className="w-full pt-2 border-t border-[#262930]/70 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {statusSummary.done > 0 && (
+              <button
+                type="button"
+                onClick={() => toggleStatusFilter('done')}
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                  filters.status === 'done'
+                    ? 'bg-[#4D9A70]/30 border-[#4D9A70] text-[#9BE2BA]'
+                    : 'bg-[#4D9A70]/15 border-[#4D9A70]/40 text-[#6FD09C] hover:bg-[#4D9A70]/25'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-[#4D9A70]" />
+                {t('statusLegend.done', { count: statusSummary.done })}
+              </button>
+            )}
+            {statusSummary.active > 0 && (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border bg-[#4F7CAC]/15 border-[#4F7CAC]/40 text-[11px] font-medium text-[#8AB8E6]">
+                <span className="w-2 h-2 rounded-full bg-[#4F7CAC] animate-pulse" />
+                {t('statusLegend.active', { count: statusSummary.active })}
+              </span>
+            )}
+            {statusSummary.cancelled > 0 && (
+              <button
+                type="button"
+                onClick={() => toggleStatusFilter('cancelled')}
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                  filters.status === 'cancelled'
+                    ? 'bg-[#C49A45]/30 border-[#C49A45] text-[#F1D08D]'
+                    : 'bg-[#C49A45]/15 border-[#C49A45]/40 text-[#E3BA68] hover:bg-[#C49A45]/25'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-[#C49A45]" />
+                {t('statusLegend.cancelled', { count: statusSummary.cancelled })}
+              </button>
+            )}
+            {statusSummary.pendingCount > 0 && (
+              <button
+                type="button"
+                onClick={() => toggleStatusFilter('unprocessed')}
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                  filters.status === 'unprocessed'
+                    ? 'bg-[#636A78]/35 border-[#8A919E] text-[#ECEEF2]'
+                    : 'bg-[#1F2228] border-[#383E4A] text-[#B0B7C4] hover:bg-[#262930]'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-[#636A78]" />
+                {t('statusLegend.pending', { count: statusSummary.pendingCount })}
+              </button>
+            )}
+            {statusSummary.error > 0 && (
+              <button
+                type="button"
+                onClick={() => toggleStatusFilter('error')}
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                  filters.status === 'error'
+                    ? 'bg-[#C45C5C]/30 border-[#C45C5C] text-[#F2B3B3]'
+                    : 'bg-[#C45C5C]/15 border-[#C45C5C]/40 text-[#E58A8A] hover:bg-[#C45C5C]/25'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-[#C45C5C]" />
+                {t('statusLegend.error', { count: statusSummary.error })}
+              </button>
+            )}
+          </div>
+
+          {!isExporting &&
+            statusSummary.done > 0 &&
+            statusSummary.selectableUnprocessedCount > 0 && (
+              <button
+                type="button"
+                onClick={onSelectUnprocessed}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#4F7CAC]/15 hover:bg-[#4F7CAC]/25 border border-[#4F7CAC]/45 text-[11px] font-medium text-[#8AB8E6] transition-colors cursor-pointer"
+              >
+                <CheckSquare className="w-3 h-3" />
+                {t('statusLegend.selectRemaining', {
+                  count: statusSummary.selectableUnprocessedCount,
+                })}
+              </button>
+            )}
+        </div>
+      )}
     </div>
   );
 }

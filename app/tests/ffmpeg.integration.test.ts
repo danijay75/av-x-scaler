@@ -231,5 +231,24 @@ describe('Pipeline réel FFmpeg / FFprobe', () => {
     expect(out5.bitDepth).toBe(8);
     expect(out5.fps).toBe(50);
     expect(out5.hasAudio).toBe(false);
+
+    // 6) x2 H.265 10-bit .mov en mode GPU auto (vpp_amf/scale_cuda/scale_qsv ou repli)
+    const out6 = await runCase({
+      ...DEFAULT_EXPORT_CONFIG,
+      aiModelPreset: 'none',
+      scaleFactor: 2,
+      container: 'mov',
+      videoCodec: 'h265',
+      videoBitDepth: 10,
+      hardwareAccel: 'auto',
+      useHardwareAccel: true,
+      audioMode: 'remove',
+      outputMode: 'custom_dir',
+      customOutputDir: tmpDir,
+    });
+    expect(out6.width).toBe(1280);
+    expect(out6.height).toBe(720);
+    expect(out6.videoCodecRaw).toBe('hevc');
+    expect(out6.bitDepth).toBe(10);
   }, 60000);
 });

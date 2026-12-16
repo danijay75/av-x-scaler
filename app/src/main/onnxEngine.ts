@@ -1,9 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import type * as OrtTypes from 'onnxruntime-node';
 import type {
   BinaryStatus,
   ExportConfig,
+  GpuDevice,
   MediaItem,
 } from '../shared/types';
 import {
@@ -11,6 +14,7 @@ import {
   buildPreCleanFilterChain,
   computeTargetDimensions,
   resolveEffectiveHardwareAccel,
+  resolveTargetGpu,
 } from './presets';
 
 export interface TileSpec {
@@ -201,23 +205,42 @@ function writeBufferWithBackpressure(
   });
 }
 
+export function resolveDirectMlDevice(
+  config: Pick<ExportConfig, 'hardwareAccel' | 'gpuIndex'>,
+  gpus: GpuDevice[],
+): { deviceId: number; gpu: GpuDevice | null } {
+  const targetGpu = resolveTargetGpu(config, gpus);
+  if (targetGpu) {
+    const deviceId = targetGpu.dxgiIndex ?? targetGpu.index;
+    return { deviceId, gpu: targetGpu };
+  }
+  const fallbackId = config.gpuIndex !== 'auto' ? config.gpuIndex : 0;
+  return { deviceId: fallbackId, gpu: null };
+}
+
 async function createOrtSessionWithFallback(
   ort: typeof OrtTypes,
   modelPath: string,
   config: ExportConfig,
   platform: NodeJS.Platform,
+  gpus: GpuDevice[],
 ): Promise<{ session: OrtTypes.InferenceSession; provider: string }> {
   const candidates: Array<{
     label: string;
     providers: OrtTypes.InferenceSession.ExecutionProviderConfig[];
+    isDml?: boolean;
   }> = [];
 
   if (config.hardwareAccel !== 'none' && config.useHardwareAccel) {
     if (platform === 'win32') {
-      const deviceId = config.gpuIndex !== 'auto' ? config.gpuIndex : 0;
+      const { deviceId, gpu } = resolveDirectMlDevice(config, gpus);
+      const label = gpu
+        ? `DirectML · GPU ${deviceId} (${gpu.name})`
+        : `DirectML · GPU ${deviceId}`;
       candidates.push({
-        label: 'DirectML GPU',
+        label,
         providers: [{ name: 'dml', deviceId }, 'cpu'],
+        isDml: true,
       });
     } else if (platform === 'darwin') {
       candidates.push({
@@ -234,6 +257,9 @@ async function createOrtSessionWithFallback(
       const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: candidate.providers,
         graphOptimizationLevel: 'all',
+        ...(candidate.isDml
+          ? { executionMode: 'sequential' as const, enableMemPattern: false }
+          : {}),
       });
       return { session, provider: candidate.label };
     } catch (err) {
@@ -303,15 +329,29 @@ export interface RunOnnxPassOptions {
   outputPath: string;
   onProgress: (progressRatio: number, stageLabel: string, etaSeconds: number | null) => void;
   registerChildren: (children: ChildProcess[]) => void;
+  registerCancelHook?: (cancelFn: () => void) => void;
   isCancelled: () => boolean;
 }
 
-export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> {
+export async function runOnnxVideoPassDirect(opts: RunOnnxPassOptions): Promise<void> {
   const { item, config, binaries, modelPath, hintScale, tileSize, outputPath } = opts;
   const ffmpegPath = binaries.ffmpeg.path;
   if (!ffmpegPath) {
     throw new Error('Moteur FFmpeg introuvable.');
   }
+
+  let lastProgressEmitAt = 0;
+  const emitProgressThrottled = (
+    ratio: number,
+    stageLabel: string,
+    etaSeconds: number | null,
+    force = false,
+  ) => {
+    const now = Date.now();
+    if (!force && now - lastProgressEmitAt < 120) return;
+    lastProgressEmitAt = now;
+    opts.onProgress(ratio, stageLabel, etaSeconds);
+  };
 
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const ort = require('onnxruntime-node') as typeof OrtTypes;
@@ -320,6 +360,7 @@ export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> 
     modelPath,
     config,
     binaries.platform,
+    binaries.gpus,
   );
 
   const fallbackToCpuSession = async (): Promise<void> => {
@@ -332,7 +373,7 @@ export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> 
   };
 
   try {
-    opts.onProgress(0.01, `Initialisation du moteur IA (${provider})…`, null);
+    emitProgressThrottled(0.01, `Initialisation du moteur IA (${provider})…`, null, true);
 
     let geom: Awaited<ReturnType<typeof probeModelGeometry>>;
     try {
@@ -547,14 +588,16 @@ export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> 
                         ),
                       )
                     : null;
-                opts.onProgress(
+                emitProgressThrottled(
                   ratio,
                   `Traitement IA (${provider}) · image ${frameIndex + 1}${
                     totalFramesEstimate > 0 ? `/${totalFramesEstimate}` : ''
                   } · zone ${tileIdx + 1}/${tiles.length}`,
                   eta,
+                  tileIdx === 0 || tileIdx === tiles.length - 1,
                 );
               }
+              await new Promise<void>((r) => setImmediate(r));
             }
 
             finalizeBlendedFrame(outAccum, outWeight, outRgb);
@@ -585,12 +628,13 @@ export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> 
                   )
                 : null;
             const pct = Math.min(99, Math.round(ratio * 100));
-            opts.onProgress(
+            emitProgressThrottled(
               ratio,
               `Traitement IA (${provider}) · image ${frameIndex}${
                 totalFramesEstimate > 0 ? `/${totalFramesEstimate}` : ''
               } (${pct}%)`,
               eta,
+              frameIndex === 1,
             );
           }
         }
@@ -605,7 +649,7 @@ export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> 
           );
         }
 
-        opts.onProgress(0.99, 'Finalisation de l’encodage vidéo…', 0);
+        emitProgressThrottled(0.99, 'Finalisation de l’encodage vidéo…', 0, true);
         encoder.stdin.end();
         await encoderDone;
       } catch (err) {
@@ -649,4 +693,142 @@ export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> 
   } finally {
     await session.release().catch(() => {});
   }
+}
+
+export interface OnnxWorkerStartMessage {
+  type: 'start';
+  payload: {
+    item: MediaItem;
+    config: ExportConfig;
+    binaries: BinaryStatus;
+    modelPath: string;
+    hintScale?: number;
+    tileSize: number;
+    outputPath: string;
+  };
+}
+
+export type OnnxWorkerInboundMessage = OnnxWorkerStartMessage | { type: 'cancel' };
+
+export type OnnxWorkerOutboundMessage =
+  | {
+      type: 'progress';
+      progressRatio: number;
+      stageLabel: string;
+      etaSeconds: number | null;
+    }
+  | { type: 'done' }
+  | { type: 'error'; message: string; cancelled: boolean };
+
+export async function runOnnxVideoPass(opts: RunOnnxPassOptions): Promise<void> {
+  const workerPath = path.join(__dirname, 'onnxWorker.js');
+  let utilityProcessApi: typeof import('electron').utilityProcess | undefined;
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electron = require('electron') as typeof import('electron');
+    if (electron?.app?.isReady?.() && typeof electron?.utilityProcess?.fork === 'function') {
+      utilityProcessApi = electron.utilityProcess;
+    }
+  } catch {
+    // Hors Electron (tests unitaires)
+  }
+
+  if (!utilityProcessApi || !fs.existsSync(workerPath)) {
+    return runOnnxVideoPassDirect(opts);
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const child = utilityProcessApi!.fork(workerPath, [], {
+      serviceName: 'AV X-Scaler AI Engine',
+    });
+
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      opts.registerChildren([]);
+    };
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    opts.registerCancelHook?.(() => {
+      if (settled) return;
+      try {
+        child.postMessage({ type: 'cancel' } satisfies OnnxWorkerInboundMessage);
+      } catch {
+        // Ignorer si déjà fermé.
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill();
+          } catch {
+            // Ignorer.
+          }
+        }, 1500);
+      }
+    });
+
+    child.on('message', (raw: unknown) => {
+      const msg = raw as OnnxWorkerOutboundMessage;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'progress') {
+        opts.onProgress(msg.progressRatio, msg.stageLabel, msg.etaSeconds);
+      } else if (msg.type === 'done') {
+        finishResolve();
+      } else if (msg.type === 'error') {
+        finishReject(new Error(msg.cancelled ? 'CANCELLED' : msg.message));
+      }
+    });
+
+    child.on('error', (type, location, report) => {
+      finishReject(
+        new Error(`Erreur du moteur IA isolé (${type}) : ${location} ${report ?? ''}`.trim()),
+      );
+    });
+
+    child.on('exit', (code) => {
+      if (settled) return;
+      if (opts.isCancelled()) {
+        finishReject(new Error('CANCELLED'));
+      } else if (code === 0) {
+        finishResolve();
+      } else {
+        finishReject(
+          new Error(`Le processus moteur IA s’est arrêté de façon inattendue (code ${code}).`),
+        );
+      }
+    });
+
+    const startMsg: OnnxWorkerStartMessage = {
+      type: 'start',
+      payload: {
+        item: opts.item,
+        config: opts.config,
+        binaries: opts.binaries,
+        modelPath: opts.modelPath,
+        hintScale: opts.hintScale,
+        tileSize: opts.tileSize,
+        outputPath: opts.outputPath,
+      },
+    };
+    child.postMessage(startMsg);
+  });
 }

@@ -8,6 +8,7 @@ import type {
   ExportConfig,
   ModelDownloadProgressEvent,
 } from '../shared/types';
+import { APP_VERSION } from '../shared/appInfo';
 
 export interface AiModelCatalogEntry {
   id: Exclude<AiModelPresetId, 'none' | 'custom'>;
@@ -154,7 +155,7 @@ const progressListeners = new Map<
 >();
 
 async function fetchModelResponse(url: string): Promise<Response> {
-  const headers = { 'User-Agent': 'AV-X-Scaler/1.4' };
+  const headers = { 'User-Agent': `AV-X-Scaler/${APP_VERSION}` };
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electron = require('electron') as typeof import('electron');

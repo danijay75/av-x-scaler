@@ -3,14 +3,17 @@ import path from 'node:path';
 import type {
   ExportConfig,
   GpuDevice,
+  HardwareAccelMode,
   HardwareEncodersStatus,
   MediaItem,
 } from '../shared/types';
 import {
   computeTargetDimensions,
   formatOutputFileName,
+  pickFastestGpu,
   resolveEffectiveFps,
   resolveEffectiveHardwareAccel,
+  resolveTargetGpu,
 } from '../shared/exportLogic';
 
 export * from '../shared/exportLogic';
@@ -73,11 +76,17 @@ export function buildVideo2xArgs(
   tempOutputPath: string,
   item: MediaItem,
   config: ExportConfig,
+  gpus?: GpuDevice[],
 ): string[] {
   const target = computeTargetDimensions(item.width, item.height, config.scaleFactor);
   const args: string[] = ['-i', inputPath, '-o', tempOutputPath, '-p', config.video2xProcessor];
 
-  if (config.gpuIndex !== 'auto') {
+  if (gpus && gpus.length > 0) {
+    const targetGpu = resolveTargetGpu(config, gpus);
+    if (targetGpu) {
+      args.push('-g', String(targetGpu.vulkanIndex ?? targetGpu.index));
+    }
+  } else if (config.gpuIndex !== 'auto') {
     args.push('-g', String(config.gpuIndex));
   }
 
@@ -143,6 +152,179 @@ export interface BuildFfmpegArgsOptions {
   platform: NodeJS.Platform;
   gpus?: GpuDevice[];
   forceSoftware?: boolean;
+  disableGpuFilters?: boolean;
+}
+
+export interface GpuFilterPlan {
+  backend: 'amf' | 'cuda' | 'qsv';
+  uploadFormat: string;
+  outputFormat: string;
+  keepFramesOnGpu: boolean;
+  targetWidth: number;
+  targetHeight: number;
+  applyScale: boolean;
+}
+
+function appendPostScaleFilters(
+  filters: (string | null)[],
+  config: Partial<Pick<ExportConfig, 'aiSharpness' | 'targetFps' | 'fpsMode'>>,
+): void {
+  const sharp = Math.max(
+    0,
+    Math.min(1, Number.isFinite(config.aiSharpness) ? config.aiSharpness! : 0),
+  );
+  if (sharp > 0.01) {
+    const strength = Math.min(0.95, sharp * 0.9).toFixed(2);
+    filters.push(`cas=strength=${strength}`);
+  }
+
+  if (config.targetFps && config.targetFps !== 'source' && config.fpsMode === 'optical_flow') {
+    const eff = resolveEffectiveFps(config.targetFps, 25);
+    if (eff.ffmpegRate) {
+      filters.push(
+        `minterpolate=fps=${eff.ffmpegRate}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`,
+      );
+    }
+  }
+}
+
+export function resolveGpuFilterPlan(
+  item: Pick<MediaItem, 'width' | 'height' | 'pixFmt' | 'bitDepth' | 'hasAlpha'>,
+  config: ExportConfig,
+  options: Pick<
+    BuildFfmpegArgsOptions,
+    'applyScale' | 'rawInputVideo' | 'encoders' | 'platform' | 'forceSoftware' | 'disableGpuFilters'
+  >,
+  effectiveHw: HardwareAccelMode,
+): GpuFilterPlan | null {
+  if (options.forceSoftware || options.disableGpuFilters) return null;
+  if (options.platform === 'darwin') return null;
+  if (effectiveHw !== 'amf' && effectiveHw !== 'nvenc' && effectiveHw !== 'qsv') {
+    return null;
+  }
+
+  const enc = options.encoders;
+  const backendSupportsFilter =
+    effectiveHw === 'amf'
+      ? (enc.vppAmf ?? (enc.amfH264 || enc.amfHevc || enc.amfAv1))
+      : effectiveHw === 'nvenc'
+        ? (enc.scaleCuda ?? (enc.nvencH264 || enc.nvencHevc || enc.nvencAv1))
+        : (enc.scaleQsv ?? (enc.qsvH264 || enc.qsvHevc || enc.qsvAv1));
+  if (!backendSupportsFilter) return null;
+
+  // Préserver la couche alpha en ProRes 4444 via le pipeline logiciel 10-bit.
+  if (config.videoCodec === 'prores' && config.videoProfile === '4444' && item.hasAlpha) {
+    return null;
+  }
+
+  // Préserver les sources 10-bit+ vers des codecs pro logiciels 4:2:2/4:4:4.
+  const is10BitSource = !options.rawInputVideo && (item.bitDepth ?? 8) >= 10;
+  if (
+    is10BitSource &&
+    (config.videoCodec === 'prores' || config.videoCodec === 'dnxhr' || config.videoCodec === 'dnxhd')
+  ) {
+    return null;
+  }
+
+  const is10BitOut = config.videoBitDepth === 10;
+  const usesDirectHwEncoder =
+    (effectiveHw === 'amf' &&
+      ((config.videoCodec === 'h264' && !is10BitOut && enc.amfH264) ||
+        (config.videoCodec === 'h265' && enc.amfHevc) ||
+        (config.videoCodec === 'av1' && !is10BitOut && enc.amfAv1))) ||
+    (effectiveHw === 'nvenc' &&
+      ((config.videoCodec === 'h264' && !is10BitOut && enc.nvencH264) ||
+        (config.videoCodec === 'h265' && enc.nvencHevc) ||
+        (config.videoCodec === 'av1' && enc.nvencAv1))) ||
+    (effectiveHw === 'qsv' &&
+      ((config.videoCodec === 'h264' && !is10BitOut && enc.qsvH264) ||
+        (config.videoCodec === 'h265' && enc.qsvHevc) ||
+        (config.videoCodec === 'av1' && !is10BitOut && enc.qsvAv1)));
+
+  const sourcePixFmt = options.rawInputVideo?.pixFmt ?? item.pixFmt ?? '';
+  const isRgbSource = item.hasAlpha || /rgb|bgr|gbr/i.test(sourcePixFmt);
+
+  if (!options.applyScale && !(usesDirectHwEncoder && isRgbSource)) {
+    return null;
+  }
+
+  const hasPostScaleCpuFilters =
+    (config.aiSharpness ?? 0) > 0.01 ||
+    (Boolean(config.targetFps) && config.targetFps !== 'source' && config.fpsMode === 'optical_flow');
+  const keepFramesOnGpu = usesDirectHwEncoder && !hasPostScaleCpuFilters;
+  const target = computeTargetDimensions(item.width, item.height, config.scaleFactor);
+  const backend: GpuFilterPlan['backend'] =
+    effectiveHw === 'amf' ? 'amf' : effectiveHw === 'nvenc' ? 'cuda' : 'qsv';
+
+  let uploadFormat: string;
+  let outputFormat: string;
+  if (backend === 'amf') {
+    uploadFormat = isRgbSource ? 'bgra' : is10BitSource ? 'p010le' : 'nv12';
+    outputFormat = usesDirectHwEncoder
+      ? is10BitOut
+        ? 'p010le'
+        : 'nv12'
+      : config.videoCodec === 'prores' || config.videoCodec === 'dnxhr' || config.videoCodec === 'dnxhd'
+        ? 'bgra'
+        : is10BitOut
+          ? 'p010le'
+          : 'nv12';
+  } else {
+    uploadFormat = is10BitSource ? 'p010le' : 'nv12';
+    outputFormat = is10BitOut ? 'p010le' : 'nv12';
+  }
+
+  return {
+    backend,
+    uploadFormat,
+    outputFormat,
+    keepFramesOnGpu,
+    targetWidth: target.width,
+    targetHeight: target.height,
+    applyScale: options.applyScale,
+  };
+}
+
+function buildGpuVideoFilterChain(
+  config: ExportConfig,
+  gpuPlan: GpuFilterPlan,
+  skipNoiseClean: boolean,
+): string {
+  const filters: (string | null)[] = [];
+
+  if (!skipNoiseClean) {
+    filters.push(buildPreCleanFilterChain(config.aiNoiseReduction ?? 0));
+  }
+
+  const w = gpuPlan.applyScale ? String(gpuPlan.targetWidth) : 'iw';
+  const h = gpuPlan.applyScale ? String(gpuPlan.targetHeight) : 'ih';
+
+  if (gpuPlan.backend === 'amf') {
+    filters.push(
+      `format=${gpuPlan.uploadFormat}`,
+      'hwupload',
+      `vpp_amf=w=${w}:h=${h}:format=${gpuPlan.outputFormat}:scale_type=bicubic`,
+    );
+  } else if (gpuPlan.backend === 'cuda') {
+    filters.push(
+      `format=${gpuPlan.uploadFormat}`,
+      'hwupload_cuda',
+      `scale_cuda=w=${w}:h=${h}:format=${gpuPlan.outputFormat}:interp_algo=lanczos`,
+    );
+  } else {
+    filters.push(
+      `format=${gpuPlan.uploadFormat}`,
+      'hwupload=extra_hw_frames=64',
+      `scale_qsv=w=${w}:h=${h}:format=${gpuPlan.outputFormat}:mode=hq`,
+    );
+  }
+
+  if (!gpuPlan.keepFramesOnGpu) {
+    filters.push('hwdownload', `format=${gpuPlan.outputFormat}`);
+    appendPostScaleFilters(filters, config);
+  }
+
+  return filters.filter((f): f is string => Boolean(f)).join(',');
 }
 
 export function buildPreCleanFilterChain(aiNoiseReduction: number): string | null {
@@ -181,24 +363,7 @@ export function buildVideoFilterChain(
   }
 
   filters.push(scaleFilter);
-
-  const sharp = Math.max(
-    0,
-    Math.min(1, Number.isFinite(config.aiSharpness) ? config.aiSharpness! : 0),
-  );
-  if (sharp > 0.01) {
-    const strength = Math.min(0.95, sharp * 0.9).toFixed(2);
-    filters.push(`cas=strength=${strength}`);
-  }
-
-  if (config.targetFps && config.targetFps !== 'source' && config.fpsMode === 'optical_flow') {
-    const eff = resolveEffectiveFps(config.targetFps, 25);
-    if (eff.ffmpegRate) {
-      filters.push(
-        `minterpolate=fps=${eff.ffmpegRate}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`,
-      );
-    }
-  }
+  appendPostScaleFilters(filters, config);
 
   const active = filters.filter((f): f is string => Boolean(f));
   return active.length > 0 ? active.join(',') : null;
@@ -214,6 +379,86 @@ export function buildFfmpegArgs(
 ): string[] {
   const args: string[] = ['-hide_banner', '-progress', 'pipe:1', '-nostats', '-y'];
 
+  const gpus = options.gpus ?? [];
+  const effectiveHw = options.forceSoftware
+    ? 'none'
+    : resolveEffectiveHardwareAccel(
+        config,
+        options.encoders,
+        options.platform,
+        gpus,
+      );
+  const targetGpu = resolveTargetGpu(
+    config,
+    gpus,
+    options.encoders,
+    options.platform,
+  );
+  const nvencGpu =
+    effectiveHw === 'nvenc'
+      ? targetGpu?.vendor === 'nvidia'
+        ? targetGpu
+        : pickFastestGpu(gpus.filter((g) => g.vendor === 'nvidia'))
+      : null;
+
+  const is10Bit = config.videoBitDepth === 10;
+  const usesAmfEncoder =
+    effectiveHw === 'amf' &&
+    !options.forceSoftware &&
+    ((config.videoCodec === 'h264' && !is10Bit && options.encoders.amfH264) ||
+      (config.videoCodec === 'h265' && options.encoders.amfHevc) ||
+      (config.videoCodec === 'av1' && !is10Bit && options.encoders.amfAv1));
+  const usesQsvEncoder =
+    effectiveHw === 'qsv' &&
+    !options.forceSoftware &&
+    ((config.videoCodec === 'h264' && !is10Bit && options.encoders.qsvH264) ||
+      (config.videoCodec === 'h265' && options.encoders.qsvHevc) ||
+      (config.videoCodec === 'av1' && !is10Bit && options.encoders.qsvAv1));
+
+  const gpuPlan = resolveGpuFilterPlan(item, config, options, effectiveHw);
+  let hasD3d11vaDevice = false;
+  let hasCudaDevice = false;
+
+  if (options.platform === 'win32' && (usesAmfEncoder || gpuPlan?.backend === 'amf')) {
+    const amfGpu =
+      targetGpu?.vendor === 'amd'
+        ? targetGpu
+        : pickFastestGpu(gpus.filter((g) => g.vendor === 'amd'));
+    if (amfGpu && amfGpu.dxgiIndex != null) {
+      args.push('-init_hw_device', `d3d11va=gpu:${amfGpu.dxgiIndex}`);
+      hasD3d11vaDevice = true;
+    } else if (gpuPlan?.backend === 'amf') {
+      args.push('-init_hw_device', 'd3d11va=gpu');
+      hasD3d11vaDevice = true;
+    }
+    if (gpuPlan?.backend === 'amf') {
+      args.push('-init_hw_device', 'amf=amf@gpu', '-filter_hw_device', 'amf');
+    }
+  } else if (gpuPlan?.backend === 'cuda') {
+    args.push(
+      '-init_hw_device',
+      `cuda=gpu:${nvencGpu?.nvencIndex ?? 0}`,
+      '-filter_hw_device',
+      'gpu',
+    );
+    hasCudaDevice = true;
+  } else if (options.platform === 'win32' && (usesQsvEncoder || gpuPlan?.backend === 'qsv')) {
+    const qsvGpu =
+      targetGpu?.vendor === 'intel'
+        ? targetGpu
+        : pickFastestGpu(gpus.filter((g) => g.vendor === 'intel'));
+    if (qsvGpu && qsvGpu.dxgiIndex != null) {
+      args.push('-init_hw_device', `d3d11va=gpu:${qsvGpu.dxgiIndex}`);
+      hasD3d11vaDevice = true;
+    } else if (gpuPlan?.backend === 'qsv') {
+      args.push('-init_hw_device', 'd3d11va=gpu');
+      hasD3d11vaDevice = true;
+    }
+    if (gpuPlan?.backend === 'qsv') {
+      args.push('-init_hw_device', 'qsv=qsv@gpu', '-filter_hw_device', 'qsv');
+    }
+  }
+
   if (options.rawInputVideo) {
     args.push(
       '-f',
@@ -225,6 +470,10 @@ export function buildFfmpegArgs(
       '-r',
       String(options.rawInputVideo.fps > 0 ? options.rawInputVideo.fps : 25),
     );
+  } else if (hasD3d11vaDevice) {
+    args.push('-hwaccel', 'd3d11va', '-hwaccel_device', 'gpu');
+  } else if (hasCudaDevice) {
+    args.push('-hwaccel', 'cuda', '-hwaccel_device', 'gpu');
   }
   args.push('-i', inputVideoPath);
   if (options.hasSeparateAudioInput && originalAudioSourcePath) {
@@ -240,15 +489,19 @@ export function buildFfmpegArgs(
     }
   }
 
-  const vfChain = buildVideoFilterChain(
-    item,
-    config,
-    options.applyScale,
-    Boolean(options.rawInputVideo),
-  );
+  const vfChain = gpuPlan
+    ? buildGpuVideoFilterChain(config, gpuPlan, Boolean(options.rawInputVideo))
+    : buildVideoFilterChain(
+        item,
+        config,
+        options.applyScale,
+        Boolean(options.rawInputVideo),
+      );
   if (vfChain) {
     args.push('-vf', vfChain);
   }
+
+  const omitSwPixFmt = Boolean(gpuPlan?.keepFramesOnGpu);
 
   const effectiveFps = resolveEffectiveFps(config.targetFps, item.fps);
   if (
@@ -259,20 +512,6 @@ export function buildFfmpegArgs(
   ) {
     args.push('-r', effectiveFps.ffmpegRate);
   }
-
-  const gpus = options.gpus ?? [];
-  const effectiveHw = options.forceSoftware
-    ? 'none'
-    : resolveEffectiveHardwareAccel(
-        config,
-        options.encoders,
-        options.platform,
-        gpus,
-      );
-  const selectedGpu =
-    config.gpuIndex !== 'auto'
-      ? gpus.find((g) => g.index === config.gpuIndex)
-      : undefined;
 
   switch (config.videoCodec) {
     case 'prores': {
@@ -317,8 +556,8 @@ export function buildFfmpegArgs(
       break;
     }
     case 'h264': {
-      const is10Bit = config.videoBitDepth === 10;
-      if (is10Bit) {
+      const is10BitCodec = config.videoBitDepth === 10;
+      if (is10BitCodec) {
         // H.264 10-bit (High 10) : encodage logiciel libx264 fiable sur toutes les machines.
         args.push(
           '-c:v',
@@ -333,14 +572,17 @@ export function buildFfmpegArgs(
           'yuv420p10le',
         );
       } else if (effectiveHw === 'nvenc' && options.encoders.nvencH264) {
-        args.push('-c:v', 'h264_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5', '-pix_fmt', 'yuv420p');
-        if (selectedGpu && selectedGpu.nvencIndex !== null) {
-          args.push('-gpu', String(selectedGpu.nvencIndex));
+        args.push('-c:v', 'h264_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5');
+        if (!omitSwPixFmt) args.push('-pix_fmt', 'yuv420p');
+        if (nvencGpu && nvencGpu.nvencIndex !== null) {
+          args.push('-gpu', String(nvencGpu.nvencIndex));
         }
       } else if (effectiveHw === 'amf' && options.encoders.amfH264) {
-        args.push('-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(config.qualityCrf), '-qp_p', String(config.qualityCrf), '-pix_fmt', 'yuv420p');
+        args.push('-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(config.qualityCrf), '-qp_p', String(config.qualityCrf));
+        if (!omitSwPixFmt) args.push('-pix_fmt', 'yuv420p');
       } else if (effectiveHw === 'qsv' && options.encoders.qsvH264) {
-        args.push('-c:v', 'h264_qsv', '-global_quality', String(config.qualityCrf), '-preset', 'medium', '-pix_fmt', 'nv12');
+        args.push('-c:v', 'h264_qsv', '-global_quality', String(config.qualityCrf), '-preset', 'medium');
+        if (!omitSwPixFmt) args.push('-pix_fmt', 'nv12');
       } else if (effectiveHw === 'mf' && options.encoders.mfH264) {
         const q = Math.max(10, Math.min(100, 100 - config.qualityCrf * 2));
         args.push('-c:v', 'h264_mf', '-rate_control', 'quality', '-quality', String(q), '-pix_fmt', 'nv12');
@@ -356,17 +598,23 @@ export function buildFfmpegArgs(
       break;
     }
     case 'h265': {
-      const is10Bit = config.videoBitDepth === 10;
-      if (is10Bit) {
+      const is10BitCodec = config.videoBitDepth === 10;
+      if (is10BitCodec) {
         if (effectiveHw === 'nvenc' && options.encoders.nvencHevc) {
-          args.push('-c:v', 'hevc_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5', '-profile:v', 'main10', '-pix_fmt', 'p010le', '-tag:v', 'hvc1');
-          if (selectedGpu && selectedGpu.nvencIndex !== null) {
-            args.push('-gpu', String(selectedGpu.nvencIndex));
+          args.push('-c:v', 'hevc_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5', '-profile:v', 'main10');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'p010le');
+          args.push('-tag:v', 'hvc1');
+          if (nvencGpu && nvencGpu.nvencIndex !== null) {
+            args.push('-gpu', String(nvencGpu.nvencIndex));
           }
         } else if (effectiveHw === 'amf' && options.encoders.amfHevc) {
-          args.push('-c:v', 'hevc_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(config.qualityCrf), '-qp_p', String(config.qualityCrf), '-pix_fmt', 'p010le', '-tag:v', 'hvc1');
+          args.push('-c:v', 'hevc_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(config.qualityCrf), '-qp_p', String(config.qualityCrf));
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'p010le');
+          args.push('-tag:v', 'hvc1');
         } else if (effectiveHw === 'qsv' && options.encoders.qsvHevc) {
-          args.push('-c:v', 'hevc_qsv', '-global_quality', String(config.qualityCrf), '-preset', 'medium', '-pix_fmt', 'p010le', '-tag:v', 'hvc1');
+          args.push('-c:v', 'hevc_qsv', '-global_quality', String(config.qualityCrf), '-preset', 'medium');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'p010le');
+          args.push('-tag:v', 'hvc1');
         } else if (effectiveHw === 'videotoolbox' && options.encoders.videotoolboxHevc) {
           const q = Math.max(1, 100 - config.qualityCrf * 2);
           args.push('-c:v', 'hevc_videotoolbox', '-q:v', String(q), '-profile:v', 'main10', '-pix_fmt', 'p010le', '-tag:v', 'hvc1');
@@ -375,14 +623,20 @@ export function buildFfmpegArgs(
         }
       } else {
         if (effectiveHw === 'nvenc' && options.encoders.nvencHevc) {
-          args.push('-c:v', 'hevc_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1');
-          if (selectedGpu && selectedGpu.nvencIndex !== null) {
-            args.push('-gpu', String(selectedGpu.nvencIndex));
+          args.push('-c:v', 'hevc_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'yuv420p');
+          args.push('-tag:v', 'hvc1');
+          if (nvencGpu && nvencGpu.nvencIndex !== null) {
+            args.push('-gpu', String(nvencGpu.nvencIndex));
           }
         } else if (effectiveHw === 'amf' && options.encoders.amfHevc) {
-          args.push('-c:v', 'hevc_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(config.qualityCrf), '-qp_p', String(config.qualityCrf), '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1');
+          args.push('-c:v', 'hevc_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(config.qualityCrf), '-qp_p', String(config.qualityCrf));
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'yuv420p');
+          args.push('-tag:v', 'hvc1');
         } else if (effectiveHw === 'qsv' && options.encoders.qsvHevc) {
-          args.push('-c:v', 'hevc_qsv', '-global_quality', String(config.qualityCrf), '-preset', 'medium', '-pix_fmt', 'nv12', '-tag:v', 'hvc1');
+          args.push('-c:v', 'hevc_qsv', '-global_quality', String(config.qualityCrf), '-preset', 'medium');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'nv12');
+          args.push('-tag:v', 'hvc1');
         } else if (effectiveHw === 'mf' && options.encoders.mfHevc) {
           const q = Math.max(10, Math.min(100, 100 - config.qualityCrf * 2));
           args.push('-c:v', 'hevc_mf', '-rate_control', 'quality', '-quality', String(q), '-pix_fmt', 'nv12', '-tag:v', 'hvc1');
@@ -399,26 +653,30 @@ export function buildFfmpegArgs(
       break;
     }
     case 'av1': {
-      const is10Bit = config.videoBitDepth === 10;
-      if (is10Bit) {
+      const is10BitCodec = config.videoBitDepth === 10;
+      if (is10BitCodec) {
         if (effectiveHw === 'nvenc' && options.encoders.nvencAv1) {
-          args.push('-c:v', 'av1_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5', '-pix_fmt', 'p010le');
-          if (selectedGpu && selectedGpu.nvencIndex !== null) {
-            args.push('-gpu', String(selectedGpu.nvencIndex));
+          args.push('-c:v', 'av1_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'p010le');
+          if (nvencGpu && nvencGpu.nvencIndex !== null) {
+            args.push('-gpu', String(nvencGpu.nvencIndex));
           }
         } else {
           args.push('-c:v', 'libsvtav1', '-crf', String(config.qualityCrf), '-preset', '6', '-pix_fmt', 'yuv420p10le');
         }
       } else {
         if (effectiveHw === 'nvenc' && options.encoders.nvencAv1) {
-          args.push('-c:v', 'av1_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5', '-pix_fmt', 'yuv420p');
-          if (selectedGpu && selectedGpu.nvencIndex !== null) {
-            args.push('-gpu', String(selectedGpu.nvencIndex));
+          args.push('-c:v', 'av1_nvenc', '-rc', 'vbr', '-cq', String(config.qualityCrf), '-preset', 'p5');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'yuv420p');
+          if (nvencGpu && nvencGpu.nvencIndex !== null) {
+            args.push('-gpu', String(nvencGpu.nvencIndex));
           }
         } else if (effectiveHw === 'amf' && options.encoders.amfAv1) {
-          args.push('-c:v', 'av1_amf', '-quality', 'quality', '-pix_fmt', 'yuv420p');
+          args.push('-c:v', 'av1_amf', '-quality', 'quality');
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'yuv420p');
         } else if (effectiveHw === 'qsv' && options.encoders.qsvAv1) {
-          args.push('-c:v', 'av1_qsv', '-global_quality', String(config.qualityCrf), '-pix_fmt', 'nv12');
+          args.push('-c:v', 'av1_qsv', '-global_quality', String(config.qualityCrf));
+          if (!omitSwPixFmt) args.push('-pix_fmt', 'nv12');
         } else {
           args.push('-c:v', 'libsvtav1', '-crf', String(config.qualityCrf), '-preset', '6', '-pix_fmt', 'yuv420p');
         }

@@ -9,9 +9,11 @@ import {
   evaluateCompatibility,
   formatOutputFileName,
   isHardwareModeAvailable,
+  pickFastestGpu,
   recommendHardwareSetup,
   resolveDnxhdBitrate,
   resolveEffectiveHardwareAccel,
+  resolveTargetGpu,
   toggleSuffixToken,
 } from '../src/main/presets';
 import {
@@ -620,5 +622,369 @@ describe('presets, GPU & compatibilité AV Xscaler', () => {
     expect(enhanced).toContain('deblock=filter=strong');
     expect(enhanced).toContain('hqdn3d=');
     expect(enhanced).toContain('cas=strength=0.45');
+  });
+
+  it('préserve l’ordre DXGI Windows (Intel GPU 0, AMD GPU 1) et cible le GPU dédié', () => {
+    const dxgiGpus = normalizeGpuList([
+      {
+        name: 'Intel(R) Iris(R) Xe Graphics',
+        vendor: 'intel',
+        active: true,
+        nvencIndex: null,
+        explicitIndex: 0,
+        dxgiIndex: 0,
+        vulkanIndex: 1,
+        vramMb: 128,
+        luid: '0X00000000_0X00011DC9',
+        isDiscrete: false,
+        source: 'dxgi',
+      },
+      {
+        name: 'AMD Radeon RX 6900 XT',
+        vendor: 'amd',
+        active: false,
+        nvencIndex: null,
+        explicitIndex: 1,
+        dxgiIndex: 1,
+        vulkanIndex: 0,
+        vramMb: 16338,
+        luid: '0X00000000_0X0001223D',
+        isDiscrete: true,
+        source: 'dxgi',
+      },
+    ]);
+
+    expect(dxgiGpus[0].index).toBe(0);
+    expect(dxgiGpus[0].vendor).toBe('intel');
+    expect(dxgiGpus[1].index).toBe(1);
+    expect(dxgiGpus[1].vendor).toBe('amd');
+
+    expect(pickFastestGpu(dxgiGpus)?.index).toBe(1);
+    expect(
+      resolveTargetGpu({ hardwareAccel: 'auto', gpuIndex: 'auto' }, dxgiGpus)?.index,
+    ).toBe(1);
+
+    const rec = recommendHardwareSetup(ALL_WIN_HW, 'win32', dxgiGpus);
+    expect(rec.mode).toBe('amf');
+    expect(rec.gpu?.index).toBe(1);
+
+    const item = makeMedia();
+    const amfArgs = buildFfmpegArgs(
+      item.filePath,
+      null,
+      'out.mp4',
+      item,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        container: 'mp4',
+        videoCodec: 'h265',
+        videoBitDepth: 8,
+        hardwareAccel: 'auto',
+        gpuIndex: 'auto',
+      },
+      {
+        applyScale: false,
+        hasSeparateAudioInput: false,
+        encoders: ALL_WIN_HW,
+        platform: 'win32',
+        gpus: dxgiGpus,
+      },
+    );
+    const hwDevIdx = amfArgs.indexOf('-init_hw_device');
+    expect(hwDevIdx).toBeGreaterThan(-1);
+    expect(amfArgs[hwDevIdx + 1]).toBe('d3d11va=gpu:1');
+    expect(amfArgs).toContain('hevc_amf');
+
+    const qsvArgs = buildFfmpegArgs(
+      item.filePath,
+      null,
+      'out.mp4',
+      item,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        container: 'mp4',
+        videoCodec: 'h264',
+        videoBitDepth: 8,
+        hardwareAccel: 'qsv',
+        gpuIndex: 0,
+      },
+      {
+        applyScale: false,
+        hasSeparateAudioInput: false,
+        encoders: ALL_WIN_HW,
+        platform: 'win32',
+        gpus: dxgiGpus,
+      },
+    );
+    const qsvHwIdx = qsvArgs.indexOf('-init_hw_device');
+    expect(qsvHwIdx).toBeGreaterThan(-1);
+    expect(qsvArgs[qsvHwIdx + 1]).toBe('d3d11va=gpu:0');
+    expect(qsvArgs).toContain('h264_qsv');
+
+    const v2xArgs = buildVideo2xArgs(
+      item.filePath,
+      'tmp.mkv',
+      item,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 2,
+        upscaleEngine: 'video2x',
+        gpuIndex: 1,
+      },
+      dxgiGpus,
+    );
+    const gIdx = v2xArgs.indexOf('-g');
+    expect(gIdx).toBeGreaterThan(-1);
+    expect(v2xArgs[gIdx + 1]).toBe('0'); // vulkanIndex du GPU 1
+  });
+
+  it('déporte le redimensionnement et la conversion colorimétrique sur GPU (AMF, CUDA, QSV) avec repli logiciel propre', () => {
+    const dxgiGpus = normalizeGpuList([
+      {
+        name: 'Intel(R) Iris(R) Xe Graphics',
+        vendor: 'intel',
+        active: true,
+        nvencIndex: null,
+        explicitIndex: 0,
+        dxgiIndex: 0,
+        isDiscrete: false,
+        source: 'dxgi',
+      },
+      {
+        name: 'AMD Radeon RX 6900 XT',
+        vendor: 'amd',
+        active: false,
+        nvencIndex: null,
+        explicitIndex: 1,
+        dxgiIndex: 1,
+        isDiscrete: true,
+        source: 'dxgi',
+      },
+    ]);
+    const hwWithFilters: HardwareEncodersStatus = {
+      ...ALL_WIN_HW,
+      vppAmf: true,
+      scaleCuda: true,
+      scaleQsv: true,
+    };
+
+    const dxvItem = makeMedia({
+      width: 640,
+      height: 480,
+      videoCodec: 'DXV',
+      videoCodecRaw: 'dxv',
+      pixFmt: 'rgba',
+      hasAlpha: true,
+      bitDepth: 8,
+    });
+
+    // 1) DXV rgba 640x480 -> x4 H.265 10-bit AMD AMF (zéro-copie VRAM)
+    const amfDxvArgs = buildFfmpegArgs(
+      dxvItem.filePath,
+      null,
+      'out.mov',
+      dxvItem,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 4,
+        container: 'mov',
+        videoCodec: 'h265',
+        videoBitDepth: 10,
+        hardwareAccel: 'auto',
+        gpuIndex: 'auto',
+      },
+      {
+        applyScale: true,
+        hasSeparateAudioInput: false,
+        encoders: hwWithFilters,
+        platform: 'win32',
+        gpus: dxgiGpus,
+      },
+    );
+    expect(amfDxvArgs).toContain('d3d11va=gpu:1');
+    expect(amfDxvArgs).toContain('amf=amf@gpu');
+    expect(amfDxvArgs).toContain('-filter_hw_device');
+    expect(amfDxvArgs).toContain('amf');
+    expect(amfDxvArgs).toContain('-hwaccel');
+    expect(amfDxvArgs).toContain('d3d11va');
+    const vfIdx = amfDxvArgs.indexOf('-vf');
+    expect(vfIdx).toBeGreaterThan(-1);
+    expect(amfDxvArgs[vfIdx + 1]).toBe(
+      'format=bgra,hwupload,vpp_amf=w=2560:h=1920:format=p010le:scale_type=bicubic',
+    );
+    expect(amfDxvArgs).toContain('hevc_amf');
+    expect(amfDxvArgs).not.toContain('-pix_fmt');
+
+    // 2) NVIDIA NVENC x2 -> scale_cuda + h264_nvenc sans -pix_fmt
+    const item = makeMedia({ width: 640, height: 360 });
+    const nvencScaleArgs = buildFfmpegArgs(
+      item.filePath,
+      null,
+      'out.mp4',
+      item,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 2,
+        container: 'mp4',
+        videoCodec: 'h264',
+        videoBitDepth: 8,
+        hardwareAccel: 'nvenc',
+        gpuIndex: 1,
+      },
+      {
+        applyScale: true,
+        hasSeparateAudioInput: false,
+        encoders: hwWithFilters,
+        platform: 'win32',
+        gpus: SAMPLE_GPUS,
+      },
+    );
+    const nvVfIdx = nvencScaleArgs.indexOf('-vf');
+    expect(nvencScaleArgs[nvVfIdx + 1]).toBe(
+      'format=nv12,hwupload_cuda,scale_cuda=w=1280:h=720:format=nv12:interp_algo=lanczos',
+    );
+    expect(nvencScaleArgs).toContain('h264_nvenc');
+    expect(nvencScaleArgs).not.toContain('-pix_fmt');
+
+    // 3) Intel QSV x2 -> scale_qsv + h264_qsv sans -pix_fmt
+    const qsvScaleArgs = buildFfmpegArgs(
+      item.filePath,
+      null,
+      'out.mp4',
+      item,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 2,
+        container: 'mp4',
+        videoCodec: 'h264',
+        videoBitDepth: 8,
+        hardwareAccel: 'qsv',
+        gpuIndex: 0,
+      },
+      {
+        applyScale: true,
+        hasSeparateAudioInput: false,
+        encoders: hwWithFilters,
+        platform: 'win32',
+        gpus: dxgiGpus,
+      },
+    );
+    const qsvVfIdx = qsvScaleArgs.indexOf('-vf');
+    expect(qsvScaleArgs[qsvVfIdx + 1]).toBe(
+      'format=nv12,hwupload=extra_hw_frames=64,scale_qsv=w=1280:h=720:format=nv12:mode=hq',
+    );
+    expect(qsvScaleArgs).toContain('h264_qsv');
+    expect(qsvScaleArgs).not.toContain('-pix_fmt');
+
+    // 4) ProRes 422 HQ x2 sur GPU AMD -> vpp_amf + hwdownload puis prores_ks
+    const proresGpuArgs = buildFfmpegArgs(
+      item.filePath,
+      null,
+      'out.mov',
+      item,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 2,
+        container: 'mov',
+        videoCodec: 'prores',
+        videoProfile: 'hq',
+        hardwareAccel: 'auto',
+        gpuIndex: 'auto',
+      },
+      {
+        applyScale: true,
+        hasSeparateAudioInput: false,
+        encoders: hwWithFilters,
+        platform: 'win32',
+        gpus: dxgiGpus,
+      },
+    );
+    const prVfIdx = proresGpuArgs.indexOf('-vf');
+    expect(proresGpuArgs[prVfIdx + 1]).toBe(
+      'format=nv12,hwupload,vpp_amf=w=1280:h=720:format=bgra:scale_type=bicubic,hwdownload,format=bgra',
+    );
+    expect(proresGpuArgs).toContain('prores_ks');
+
+    // 5) ProRes 4444 avec couche alpha -> reste sur scale CPU pour préserver l'alpha
+    const prores4444AlphaArgs = buildFfmpegArgs(
+      dxvItem.filePath,
+      null,
+      'out.mov',
+      dxvItem,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 2,
+        container: 'mov',
+        videoCodec: 'prores',
+        videoProfile: '4444',
+        hardwareAccel: 'auto',
+        gpuIndex: 'auto',
+      },
+      {
+        applyScale: true,
+        hasSeparateAudioInput: false,
+        encoders: hwWithFilters,
+        platform: 'win32',
+        gpus: dxgiGpus,
+      },
+    );
+    const pr4VfIdx = prores4444AlphaArgs.indexOf('-vf');
+    expect(prores4444AlphaArgs[pr4VfIdx + 1]).toContain('scale=1280:960:flags=lanczos');
+    expect(prores4444AlphaArgs).not.toContain('vpp_amf');
+
+    // 6) disableGpuFilters: true -> revient sur scale CPU tout en conservant hevc_amf + -pix_fmt p010le
+    const noGpuFilterArgs = buildFfmpegArgs(
+      dxvItem.filePath,
+      null,
+      'out.mov',
+      dxvItem,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        scaleFactor: 4,
+        container: 'mov',
+        videoCodec: 'h265',
+        videoBitDepth: 10,
+        hardwareAccel: 'auto',
+        gpuIndex: 'auto',
+      },
+      {
+        applyScale: true,
+        hasSeparateAudioInput: false,
+        encoders: hwWithFilters,
+        platform: 'win32',
+        gpus: dxgiGpus,
+        disableGpuFilters: true,
+      },
+    );
+    const ngVfIdx = noGpuFilterArgs.indexOf('-vf');
+    expect(noGpuFilterArgs[ngVfIdx + 1]).toContain('scale=2560:1920:flags=lanczos');
+    expect(noGpuFilterArgs).toContain('hevc_amf');
+    expect(noGpuFilterArgs).toContain('-pix_fmt');
+    expect(noGpuFilterArgs).toContain('p010le');
+
+    // 7) targetFps: 'source' -> conserve exactement les FPS d'origine (pas de -r ni minterpolate)
+    const keepFpsArgs = buildFfmpegArgs(
+      dxvItem.filePath,
+      null,
+      'out.mov',
+      dxvItem,
+      {
+        ...DEFAULT_EXPORT_CONFIG,
+        targetFps: 'source',
+        fpsMode: 'optical_flow',
+        container: 'mov',
+        videoCodec: 'h265',
+        videoBitDepth: 10,
+      },
+      {
+        applyScale: false,
+        hasSeparateAudioInput: false,
+        encoders: NO_HW,
+        platform: 'win32',
+        gpus: [],
+      },
+    );
+    expect(keepFpsArgs).not.toContain('-r');
+    expect(keepFpsArgs.join(' ')).not.toContain('minterpolate');
   });
 });

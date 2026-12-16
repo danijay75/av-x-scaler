@@ -16,6 +16,7 @@ export type SortDirection = 'asc' | 'desc';
 export type AudioFilter = 'all' | 'with_audio' | 'without_audio';
 export type AlphaFilter = 'all' | 'with_alpha' | 'without_alpha';
 export type ResolutionBucket = 'all' | 'sd' | 'hd' | 'fhd' | 'uhd';
+export type StatusFilter = 'all' | 'done' | 'unprocessed' | 'cancelled' | 'error';
 
 export interface TableFilters {
   search: string;
@@ -24,6 +25,7 @@ export interface TableFilters {
   videoCodec: string;
   audioCodec: string;
   resolution: ResolutionBucket;
+  status: StatusFilter;
 }
 
 export interface TableSortState {
@@ -38,6 +40,7 @@ export const DEFAULT_FILTERS: TableFilters = {
   videoCodec: 'all',
   audioCodec: 'all',
   resolution: 'all',
+  status: 'all',
 };
 
 function matchesResolution(item: MediaItem, bucket: ResolutionBucket): boolean {
@@ -74,6 +77,10 @@ export function filterAndSortMediaItems(
     if (filters.videoCodec !== 'all' && item.videoCodec !== filters.videoCodec) return false;
     if (filters.audioCodec !== 'all' && item.audioCodec !== filters.audioCodec) return false;
     if (!matchesResolution(item, filters.resolution)) return false;
+    if (filters.status === 'done' && item.status !== 'done') return false;
+    if (filters.status === 'unprocessed' && item.status === 'done') return false;
+    if (filters.status === 'cancelled' && item.status !== 'cancelled') return false;
+    if (filters.status === 'error' && item.status !== 'error') return false;
     return true;
   });
 
